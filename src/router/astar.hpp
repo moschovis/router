@@ -103,7 +103,10 @@ private:
         if (via_halo_.empty()) return 1.0f;
         return 1.0f + present_factor_ * static_cast<float>(via_halo_[a.index()] + via_halo_[b.index()]);
     }
-    void relax(CellIndex from, float g_from, CellIndex to, float base, float mult = 1.0f) noexcept;
+    /// (x, y) = συντεταγμένες του `to`, γνωστές από την κίνηση: έτσι το inner
+    /// loop δεν κάνει διαιρέσεις (Grid3D::pos) για το heuristic.
+    void relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y, float base,
+               float mult = 1.0f) noexcept;
 
     const Grid3D&                  grid_;
     SearchCosts                    costs_;

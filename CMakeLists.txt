@@ -1,28 +1,74 @@
-cmake_minimum_required(VERSION 3.20)
-project(pcb_autorouter LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.20...3.31)
+project(pcb_autorouter
+  VERSION 0.1.0
+  DESCRIPTION "Grid-based PCB autorouter: Specctra DSN in, SES out"
+  LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+option(PCB_BUILD_TESTS          "Build the unit / integration tests"            ON)
+option(BUILD_BENCHMARKS         "Build benchmark_test (runs autorouter on boards/sample.dsn)" ON)
+option(PCB_SANITIZE             "Build with AddressSanitizer + UBSan (GCC/Clang, not MinGW)" OFF)
+option(PCB_WARNINGS_AS_ERRORS   "Treat compiler warnings as errors"              OFF)
+
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# Δεν χρησιμοποιούμε C++20 modules: χωρίς dependency scanning (CMake ≥ 3.28 το
+# ενεργοποιεί για C++20 και προσθέτει ένα βήμα ανά αρχείο).
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-option(PCB_SANITIZE "Build with ASan/UBSan (spec §5)" OFF)
+# Single-config generators (Ninja, Makefiles): Release αν δεν δόθηκε τύπος.
+get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT _multi_config AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+endif()
 
-set(PCB_WARNINGS -Wall -Wextra -Wpedantic -Wconversion)
+# ---------------------------------------------------------------------------
+# Compiler flags (interface targets, ανά compiler με generator expressions)
+# ---------------------------------------------------------------------------
+set(_gcc_like "$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>")
+set(_msvc     "$<CXX_COMPILER_ID:MSVC>")
 
+# Αυστηρά warnings για τον κώδικα της βιβλιοθήκης.
+add_library(pcb_warnings INTERFACE)
+target_compile_options(pcb_warnings INTERFACE
+  $<${_gcc_like}:-Wall -Wextra -Wpedantic -Wconversion>
+  $<${_msvc}:/W4 /permissive->
+  $<$<BOOL:${PCB_WARNINGS_AS_ERRORS}>:$<${_gcc_like}:-Werror>$<${_msvc}:/WX>>)
+
+# Ελαφρύτερα για τα tests (χωρίς -Wconversion).
+add_library(pcb_test_warnings INTERFACE)
+target_compile_options(pcb_test_warnings INTERFACE
+  $<${_gcc_like}:-Wall -Wextra -Wpedantic>
+  $<${_msvc}:/W3 /permissive->)
+
+add_library(pcb_sanitizers INTERFACE)
+if(PCB_SANITIZE)
+  if(MINGW OR MSVC)
+    message(FATAL_ERROR "PCB_SANITIZE needs GCC or Clang on Linux/macOS (ASan is not available with MinGW)")
+  endif()
+  target_compile_options(pcb_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(pcb_sanitizers INTERFACE -fsanitize=address,undefined)
+endif()
+
+# ---------------------------------------------------------------------------
+# Libraries
+# ---------------------------------------------------------------------------
+
+# DSN parser + board model + 3D grid.
 add_library(pcb_core
   src/dsn/dsn_lexer.cpp
   src/dsn/dsn_parser.cpp
   src/grid/grid3d.cpp
   src/grid/grid_builder.cpp
 )
-target_include_directories(pcb_core PUBLIC src)
-target_compile_options(pcb_core PRIVATE ${PCB_WARNINGS})
-if(PCB_SANITIZE)
-  target_compile_options(pcb_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(pcb_core PUBLIC -fsanitize=address,undefined)
-endif()
+target_include_directories(pcb_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(pcb_core PUBLIC cxx_std_20)
+target_link_libraries(pcb_core PRIVATE pcb_warnings PUBLIC pcb_sanitizers)
 
-# Router core: A* + PathFinder (negotiated congestion) + clearance + optimizer.
+# Router: A*, PathFinder (negotiated congestion), clearance, optimizer.
 add_library(router_core
   src/router/route.cpp
   src/router/occupancy.cpp
@@ -30,53 +76,52 @@ add_library(router_core
   src/router/pathfinder.cpp
   src/router/optimizer.cpp
 )
-target_link_libraries(router_core PUBLIC pcb_core)
-target_compile_options(router_core PRIVATE ${PCB_WARNINGS})
+target_link_libraries(router_core PUBLIC pcb_core PRIVATE pcb_warnings)
 
-# SES export + end-to-end pipeline (κοινό για το CLI και το e2e test).
+# SES export + end-to-end pipeline (κοινό για το CLI και τα tests).
 add_library(pipeline_core
   src/export/ses_exporter.cpp
   src/app/pipeline.cpp
 )
-target_link_libraries(pipeline_core PUBLIC router_core)
-target_compile_options(pipeline_core PRIVATE ${PCB_WARNINGS})
+target_link_libraries(pipeline_core PUBLIC router_core PRIVATE pcb_warnings)
 
-# CLI: autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 add_executable(autorouter src/main.cpp)
-target_link_libraries(autorouter PRIVATE pipeline_core)
-target_compile_options(autorouter PRIVATE ${PCB_WARNINGS})
+target_link_libraries(autorouter PRIVATE pipeline_core pcb_warnings)
 
-enable_testing()
+include(GNUInstallDirs)
+install(TARGETS autorouter RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-add_executable(model_compile_check src/model/model_compile_check.cpp)
-target_link_libraries(model_compile_check PRIVATE pcb_core)
-target_compile_options(model_compile_check PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME model_compile_check COMMAND model_compile_check)
+# ---------------------------------------------------------------------------
+# Tests:  ctest --test-dir build --output-on-failure
+# ---------------------------------------------------------------------------
+if(PCB_BUILD_TESTS)
+  enable_testing()
 
-foreach(t dsn_parser_test grid_test)
-  add_executable(${t} tests/${t}.cpp)
-  target_link_libraries(${t} PRIVATE pcb_core)
-  target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME ${t} COMMAND ${t})
-endforeach()
+  # pcb_add_test(<name> <source> <library> [LABELS ...] [ARGS ...])
+  function(pcb_add_test name source lib)
+    cmake_parse_arguments(T "" "" "LABELS;ARGS" ${ARGN})
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE ${lib} pcb_test_warnings)
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+    add_test(NAME ${name} COMMAND ${name} ${T_ARGS})
+    set_tests_properties(${name} PROPERTIES LABELS "${T_LABELS}" TIMEOUT 300)
+  endfunction()
 
-add_executable(router_test tests/router_test.cpp)
-target_link_libraries(router_test PRIVATE router_core)
-target_compile_options(router_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME router_test COMMAND router_test)
+  pcb_add_test(model_compile_check src/model/model_compile_check.cpp pcb_core     LABELS unit)
+  pcb_add_test(dsn_parser_test     tests/dsn_parser_test.cpp         pcb_core     LABELS unit)
+  pcb_add_test(grid_test           tests/grid_test.cpp               pcb_core     LABELS unit)
+  pcb_add_test(router_test         tests/router_test.cpp             router_core  LABELS unit)
+  pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
-add_executable(e2e_test tests/e2e_test.cpp)
-target_link_libraries(e2e_test PRIVATE pipeline_core)
-target_compile_options(e2e_test PRIVATE -Wall -Wextra -Wpedantic)
-add_test(NAME e2e_test COMMAND e2e_test)
-
-# Real-world benchmark: τρέχει το CLI στο boards/sample.dsn και κάνει DRC στο SES.
-add_executable(benchmark_test tests/benchmark_test.cpp)
-target_link_libraries(benchmark_test PRIVATE pipeline_core)
-target_compile_options(benchmark_test PRIVATE -Wall -Wextra -Wpedantic)
-target_compile_definitions(benchmark_test PRIVATE
-  AUTOROUTER_EXE="$<TARGET_FILE:autorouter>"
-  SAMPLE_DSN="${CMAKE_CURRENT_SOURCE_DIR}/boards/sample.dsn"
-)
-add_dependencies(benchmark_test autorouter)
-add_test(NAME benchmark_test COMMAND benchmark_test)
+  # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει
+  # ανεξάρτητο DRC στο SES. Οι διαδρομές περνούν ως ορίσματα, όχι hardcoded.
+  if(BUILD_BENCHMARKS)
+    pcb_add_test(benchmark_test tests/benchmark_test.cpp pipeline_core
+      LABELS benchmark
+      ARGS $<TARGET_FILE:autorouter> ${PROJECT_SOURCE_DIR}/boards/sample.dsn)
+    add_dependencies(benchmark_test autorouter)
+  endif()
+endif()

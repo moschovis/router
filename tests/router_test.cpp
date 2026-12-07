@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -15,6 +16,17 @@
 using namespace pcb;
 using namespace pcb::grid;
 using namespace pcb::router;
+
+
+// Μετρητής δεσμεύσεων: ελέγχει ότι το A* δεν δεσμεύει μνήμη μετά το warm-up.
+static std::size_t g_allocs = 0;
+void* operator new(std::size_t n) {
+    ++g_allocs;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 static int failures = 0;
 #define CHECK(cond)                                                              \
@@ -306,6 +318,120 @@ static void test_astar_basics() {
     CHECK(astar.heap_capacity() == cap);
 }
 
+// ---------------------------------------------------------------------------
+// Edge keepout
+// ---------------------------------------------------------------------------
+
+static double seg_dist(double px, double py, double ax, double ay, double bx, double by) {
+    const double dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+    const double t = L2 > 0 ? std::clamp(((px - ax) * dx + (py - ay) * dy) / L2, 0.0, 1.0) : 0.0;
+    return std::hypot(ax + t * dx - px, ay + t * dy - py);
+}
+static double seg_seg_dist(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy) {
+    return std::min({seg_dist(ax, ay, cx, cy, dx, dy), seg_dist(bx, by, cx, cy, dx, dy),
+                     seg_dist(cx, cy, ax, ay, bx, by), seg_dist(dx, dy, ax, ay, bx, by)});
+}
+
+/// Ελάχιστη απόσταση (nm) των tracks/vias του route από το περίγραμμα. Ελέγχει
+/// τα ευθύγραμμα τμήματα ανάμεσα στους κόμβους, όχι μόνο τους κόμβους.
+struct EdgeDist { double track = 1e300, via = 1e300; };
+static EdgeDist edge_distance(const Board& b, const RoutingGrid& rg, const NetRoute& r) {
+    const std::vector<Point> poly = GridBuilder::outline_vertices(b);
+    EdgeDist d;
+    for (const auto& seg : r.segments)
+        for (std::size_t k = 0; k < seg.size(); ++k) {
+            const Point p = rg.xf.to_nm(rg.grid.pos(seg[k]));
+            const Point q = rg.xf.to_nm(rg.grid.pos(seg[k == 0 ? 0 : k - 1]));
+            const bool via = std::binary_search(r.via_cells.begin(), r.via_cells.end(), seg[k]);
+            for (std::size_t i = 0; i < poly.size(); ++i) {
+                const Point a = poly[i], c = poly[(i + 1) % poly.size()];
+                d.track = std::min(d.track, seg_seg_dist(double(q.x), double(q.y), double(p.x), double(p.y),
+                                                         double(a.x), double(a.y), double(c.x), double(c.y)));
+                if (via) d.via = std::min(d.via, seg_dist(double(p.x), double(p.y), double(a.x), double(a.y),
+                                                          double(c.x), double(c.y)));
+            }
+        }
+    return d;
+}
+
+// 5. Trace που "αγκαλιάζει" την άκρη: ένας τοίχος χωρίς net αφήνει μόνο ένα
+//    στενό πέρασμα δίπλα στην κάτω άκρη. Το track πρέπει να μείνει ≥ edge + w/2.
+static void test_edge_hugging() {
+    Board b = make_board();
+    const NetId n = b.add_net("N");
+    // Τοίχος y 1.1 … 8.0 (ακουμπά την πάνω άκρη), σε όλα τα layers. Η ζώνη του
+    // φτάνει ως y = 0.775, το edge keepout ως 0.629: μένει μόνο η σειρά y = 0.7 mm.
+    const Point wc{mm(5), mm(4.55)};
+    b.add_pad({.pin = {"W", "1"}, .position = wc, .shape = Box::centered(wc, mm(1), mm(6.9)),
+               .layers = LayerMask::first_n(2)});
+    smd(b, n, "J1", "1", 1.5, 2.5, 0.5, 0.5);
+    smd(b, n, "J2", "1", 8.5, 2.5, 0.5, 0.5);
+    RoutingGrid rg = GridBuilder{b}.build();
+    PathFinder pf{b, rg};
+    RouteResult res = pf.run();
+    CHECK(res.success());
+    check_route(b, rg, res.routes[0]);
+
+    const double need_track = double(b.rules().edge_clearance + b.rules().track_width / 2);  // 0.625 mm
+    const double need_via = double(b.rules().edge_clearance + b.rules().via_diameter / 2);   // 0.8 mm
+    EdgeDist d = edge_distance(b, rg, res.routes[0]);
+    CHECK(d.track >= need_track);
+    CHECK(d.track < mm(0.75));  // πέρασε πράγματι δίπλα στην άκρη
+    CHECK(d.via >= need_via);
+
+    (void)optimize_routes(rg, pf.occupancy(), res);  // και μετά τον optimizer
+    check_route(b, rg, res.routes[0]);
+    d = edge_distance(b, rg, res.routes[0]);
+    CHECK(d.track >= need_track && d.via >= need_via);
+}
+
+// 6. L-shaped board: η συντομότερη διαδρομή κόβει την εσωτερική (κοίλη) γωνία.
+//    Και τα τμήματα κοντά στην κορυφή πρέπει να κρατούν το περιθώριο.
+static void test_concave_outline() {
+    Board b;
+    b.add_layer("F.Cu");
+    b.add_layer("B.Cu");
+    b.set_outline_polygon({{0, 0}, {mm(10), 0}, {mm(10), mm(4)}, {mm(4), mm(4)}, {mm(4), mm(8)}, {0, mm(8)}});
+    const NetId n = b.add_net("N");
+    smd(b, n, "J1", "1", 8.5, 2.0, 0.5, 0.5);
+    smd(b, n, "J2", "1", 2.0, 6.5, 0.5, 0.5);
+    RoutingGrid rg = GridBuilder{b}.build();
+    PathFinder pf{b, rg};
+    RouteResult res = pf.run();
+    CHECK(res.success());
+    check_route(b, rg, res.routes[0]);
+    (void)optimize_routes(rg, pf.occupancy(), res);
+    check_route(b, rg, res.routes[0]);
+
+    const EdgeDist d = edge_distance(b, rg, res.routes[0]);
+    CHECK(d.track >= double(b.rules().edge_clearance + b.rules().track_width / 2));
+    CHECK(d.track < mm(0.75));  // περνά δίπλα στη γωνία (4, 4)
+    CHECK(d.via >= double(b.rules().edge_clearance + b.rules().via_diameter / 2));
+}
+
+// 7. Το εσωτερικό loop του A* δεν δεσμεύει μνήμη (μετά το warm-up), ακόμη και
+//    με vias, congestion και πολλές πηγές/targets.
+static void test_astar_zero_alloc() {
+    Grid3D g{200, 150, 2};
+    for (int y = 0; y < 140; ++y) g.at(g.index({100, y, LayerId{0}})).set(CellFlag::Obstacle);  // τοίχος στο F.Cu
+    std::vector<std::uint16_t> via_halo(g.size(), 0);
+    for (std::uint32_t i = 0; i < g.size(); i += 7) via_halo[i] = 1;
+    for (std::uint32_t i = 0; i < g.size(); i += 5) g.at(CellIndex{i}).present_cost = 0.5f;
+
+    AStar astar{g};
+    astar.set_congestion(via_halo, 0.5f);
+    std::vector<CellIndex> path;
+    const CellIndex src[] = {g.index({5, 5, LayerId{0}}), g.index({5, 100, LayerId{0}})};
+    const CellIndex dst[] = {g.index({190, 20, LayerId{0}}), g.index({190, 130, LayerId{1}})};
+    CHECK(astar.search(NetId{0}, src, dst, path).valid());  // warm-up: heap/path μεγαλώνουν εδώ
+    const std::size_t before = g_allocs;
+    std::size_t found = 0;
+    for (int i = 0; i < 50; ++i) found += astar.search(NetId{0}, src, dst, path).valid();
+    CHECK(found == 50);
+    CHECK(g_allocs == before);
+    if (g_allocs != before) std::printf("  A* allocated %zu times in 50 searches\n", g_allocs - before);
+}
+
 int main() {
     test_two_pin();
     test_three_pin();
@@ -313,6 +439,9 @@ int main() {
     test_parallel_clearance();
     test_optimizer();
     test_astar_basics();
+    test_edge_hugging();
+    test_concave_outline();
+    test_astar_zero_alloc();
     if (failures == 0) std::printf("router_test: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

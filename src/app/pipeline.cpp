@@ -24,6 +24,7 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     // 1. Parse
     auto t0 = Clock::now();
     dsn::ParseResult parsed = dsn::parse_dsn(dsn_text);
+    if (opt.edge_clearance) parsed.board.rules().edge_clearance = *opt.edge_clearance;
     const Board& board = parsed.board;
     res.warnings = std::move(parsed.warnings);
     res.times.parse_ms = ms_since(t0);

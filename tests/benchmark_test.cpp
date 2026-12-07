@@ -2,11 +2,11 @@
 // ελέγχει το .ses με ανεξάρτητο γεωμετρικό DRC (σε nm, πάνω στα πραγματικά
 // σχήματα των pads), όχι με τα δεδομένα του grid του router.
 //
-// Ορίζονται από το build (CMake: target_compile_definitions):
-//   AUTOROUTER_EXE  διαδρομή του εκτελέσιμου autorouter
-//   SAMPLE_DSN      διαδρομή του boards/sample.dsn
+// Χρήση (το ctest τα περνά αυτόματα):
+//   benchmark_test <path/to/autorouter> <path/to/boards/sample.dsn>
 #include "app/pipeline.hpp"
 #include "dsn/dsn_parser.hpp"
+#include "grid/grid_builder.hpp"
 #include "sexpr.hpp"
 
 #include <algorithm>
@@ -22,13 +22,6 @@
 #include <string>
 #include <variant>
 #include <vector>
-
-#ifndef AUTOROUTER_EXE
-#error "AUTOROUTER_EXE must be defined by the build"
-#endif
-#ifndef SAMPLE_DSN
-#error "SAMPLE_DSN must be defined by the build"
-#endif
 
 using namespace pcb;
 using test_sexpr::Node;
@@ -111,13 +104,18 @@ static int run_command(const std::string& cmd) {
 
 // ---------------------------------------------------------------------------
 
-int main() {
+int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+    if (argc != 3) {
+        std::fprintf(stderr, "usage: %s <autorouter executable> <board.dsn>\n", argv[0]);
+        return 1;
+    }
+    const std::string exe = argv[1], dsn_path = argv[2];
     const fs::path out = fs::temp_directory_path() / "pcb_benchmark_sample.ses";
     fs::remove(out);
 
     // 1. Το CLI τρέχει end-to-end στο sample board.
-    const std::string cmd = std::string{"\""} + AUTOROUTER_EXE + "\" \"" + SAMPLE_DSN + "\" -o \"" + out.string() + "\"";
+    const std::string cmd = "\"" + exe + "\" \"" + dsn_path + "\" -o \"" + out.string() + "\"";
     std::printf("$ %s\n", cmd.c_str());
     std::fflush(stdout);
     const int rc = run_command(cmd);
@@ -134,7 +132,7 @@ int main() {
     }
     CHECK(root.head() == "session");
 
-    const dsn::ParseResult parsed = dsn::parse_dsn_file(SAMPLE_DSN);
+    const dsn::ParseResult parsed = dsn::parse_dsn_file(dsn_path);
     const Board& b = parsed.board;
     const DesignRules& r = b.rules();
 
@@ -253,11 +251,27 @@ int main() {
             for (const P& v : A.vias) report("via-pad", A.name, pn, seg_shape(v, v, pad.shape), vd / 2 + c);
         }
     }
+
+    // Edge keepout: χαλκός ≥ edge_clearance από το περίγραμμα (tracks και vias).
+    const std::vector<Point> poly = grid::GridBuilder::outline_vertices(b);
+    const double e = double(r.edge_clearance);
+    double min_edge = 1e300;
+    for (const SesNet& sn : nets)
+        for (std::size_t i = 0; i < poly.size(); ++i) {
+            const P a{double(poly[i].x), double(poly[i].y)};
+            const P z{double(poly[(i + 1) % poly.size()].x), double(poly[(i + 1) % poly.size()].y)};
+            for (const Seg& s : sn.segs) {
+                const double d = seg_seg(s.a, s.b, a, z);
+                min_edge = std::min(min_edge, d - w / 2);
+                report("track-edge", sn.name, "outline", d, w / 2 + e);
+            }
+            for (const P& v : sn.vias) report("via-edge", sn.name, "outline", pt_seg(v, a, z), vd / 2 + e);
+        }
     CHECK(violations == 0);
 
     // 5. Μετρικές (in-process, ίδιος κώδικας με το CLI) και έλεγχος του optimizer.
     std::ostringstream sink;
-    const std::string dsn_text = read_file(SAMPLE_DSN);
+    const std::string dsn_text = read_file(dsn_path);
     const app::PipelineResult res = app::run_pipeline(dsn_text, sink);
     CHECK(res.complete());
     CHECK(res.optimizer.cost_after <= res.optimizer.cost_before);
@@ -274,6 +288,7 @@ int main() {
                 res.optimizer.vias_after, res.optimizer.cost_before, res.optimizer.cost_after);
     std::printf("           min track-track %.1f um (need %.1f), min track-pad %.1f um (need %.1f), violations %zu\n",
                 min_tt / 1e3, (w + c) / 1e3, min_tp / 1e3, (w / 2 + c) / 1e3, violations);
+    std::printf("           min copper-edge %.1f um (need %.1f)\n", min_edge / 1e3, e / 1e3);
 
     fs::remove(out);
     if (failures == 0) std::printf("benchmark_test: all tests passed\n");

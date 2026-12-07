@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
 //
-// autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--no-optimize]
+// autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--edge-clearance MM] [--no-optimize]
 //
 // Exit codes:
 //   0  όλα τα nets δρομολογήθηκαν χωρίς conflicts
@@ -24,9 +24,11 @@ namespace {
 
 void usage(const char* argv0) {
     std::fprintf(stderr,
-                 "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--no-optimize]\n"
+                 "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]\n"
+                 "                 [--edge-clearance MM] [--no-optimize]\n"
                  "  --grid-res MM   grid step in mm (default: from DSN, else 0.1)\n"
                  "  --max-iters N   PathFinder iterations (default: 50)\n"
+                 "  --edge-clearance MM  copper to board outline in mm (default: 0.5)\n"
                  "  --no-optimize   skip post-route smoothing / via removal\n",
                  argv0);
 }
@@ -65,6 +67,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             opt.grid_step = pcb::mm(*mm);
+        } else if (a == "--edge-clearance") {
+            const auto v = value();
+            const auto mm = v ? parse_number<double>(*v) : std::nullopt;
+            if (!mm || !(*mm >= 0.0) || *mm > 100.0) {
+                std::fprintf(stderr, "error: --edge-clearance expects a number of mm >= 0\n");
+                return 1;
+            }
+            opt.edge_clearance = pcb::mm(*mm);
         } else if (a == "--max-iters") {
             const auto v = value();
             const auto n = v ? parse_number<int>(*v) : std::nullopt;

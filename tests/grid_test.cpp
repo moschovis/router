@@ -14,7 +14,7 @@ static int failures = 0;
     } while (0)
 
 // Board 10 × 8 mm, αρχή (0,0), 2 layers, προεπιλεγμένοι κανόνες:
-// track 0.25 → ⌈w/2⌉ = 125 µm, clearance 0.2 → pad_e = 0.325 mm, edge 0.3 mm.
+// track 0.25 → ⌈w/2⌉ = 125 µm, clearance 0.2 → pad_e = 0.325 mm, edge 0.5 mm.
 static Board make_board() {
     Board b{Box::from_corners({0, 0}, {mm(10), mm(8)})};
     b.add_layer("F.Cu");
@@ -162,12 +162,14 @@ static void test_edge_and_conflicts() {
     const RoutingGrid rg = GridBuilder{b}.build();
     const Grid3D& g = rg.grid;
 
-    // Edge: m = 0.3 + 0.125 = 0.425 mm → πρώτος νόμιμος κόμβος ⌈4.25⌉ = 5.
-    CHECK(g.at(P(4, 40, 0)).has(CellFlag::Obstacle) && !g.at(P(5, 40, 0)).has(CellFlag::Obstacle));
-    CHECK(g.at(P(96, 40, 1)).has(CellFlag::Obstacle) && !g.at(P(95, 40, 1)).has(CellFlag::Obstacle));
-    CHECK(g.at(P(50, 79, 1)).has(CellFlag::Obstacle) && !g.at(P(50, 75, 1)).has(CellFlag::Obstacle));
-    // Via: 0.3 + 0.3 = 0.6 mm → κόμβος 5 απαγορευμένος, 6 επιτρεπτός.
-    CHECK(g.at(P(5, 40, 0)).has(CellFlag::ViaForbidden) && !g.at(P(6, 20, 0)).has(CellFlag::ViaForbidden));
+    // Edge: m = ⌈√(0.625² + 0.1²/2)⌉ ≈ 0.629 mm → πρώτος νόμιμος κόμβος 7 (0.7 mm).
+    CHECK(GridBuilder::edge_track_margin(b.rules(), mm(0.1)) == 628'988);  // ⌈√(625000² + 100000²/2)⌉ = ⌈628987.3⌉
+    CHECK(g.at(P(6, 40, 0)).has(CellFlag::Obstacle) && !g.at(P(7, 40, 0)).has(CellFlag::Obstacle));
+    CHECK(g.at(P(94, 40, 1)).has(CellFlag::Obstacle) && !g.at(P(93, 40, 1)).has(CellFlag::Obstacle));
+    CHECK(g.at(P(50, 74, 1)).has(CellFlag::Obstacle) && !g.at(P(50, 73, 1)).has(CellFlag::Obstacle));
+    CHECK(g.at(P(50, 6, 0)).has(CellFlag::Obstacle) && !g.at(P(50, 7, 0)).has(CellFlag::Obstacle));
+    // Via: 0.5 + 0.3 = 0.8 mm → κόμβος 7 απαγορευμένος, 8 επιτρεπτός (απόσταση ακριβώς 0.8).
+    CHECK(g.at(P(7, 40, 0)).has(CellFlag::ViaForbidden) && !g.at(P(8, 20, 0)).has(CellFlag::ViaForbidden));
 
     // Ανάμεσα στα pads (x = 4.45 mm → κόμβοι 44, 45): κανένα net δεν περνά.
     CHECK(!g.at(P(44, 40, 0)).passable_for(a) && !g.at(P(44, 40, 0)).passable_for(c));
@@ -179,6 +181,27 @@ static void test_edge_and_conflicts() {
     CHECK(g.at(P(44, 40, 1)).passable_for(a) && g.at(P(44, 40, 1)).passable_for(c));
 }
 
+// Πολυγωνικό περίγραμμα (L-shape): εκτός πολυγώνου και κοντά στην εσωτερική
+// γωνία = Obstacle, ενώ το bbox θα τα άφηνε ελεύθερα.
+static void test_polygon_outline() {
+    Board b;
+    b.add_layer("F.Cu");
+    b.add_layer("B.Cu");
+    // (0,0) (10,0) (10,4) (4,4) (4,8) (0,8): λείπει το πάνω-δεξί τεταρτημόριο.
+    b.set_outline_polygon({{0, 0}, {mm(10), 0}, {mm(10), mm(4)}, {mm(4), mm(4)}, {mm(4), mm(8)}, {0, mm(8)}, {0, 0}});
+    CHECK(b.outline_polygon().size() == 6);  // η επανάληψη της πρώτης κορυφής αφαιρείται
+    CHECK(b.outline() == Box::from_corners({0, 0}, {mm(10), mm(8)}));
+    const Grid3D g = GridBuilder{b}.build().grid;
+
+    CHECK(g.at(P(70, 60, 0)).has(CellFlag::Obstacle));    // στο "κομμένο" τεταρτημόριο
+    CHECK(!g.at(P(70, 20, 0)).has(CellFlag::Obstacle));   // μέσα, μακριά από άκρες
+    CHECK(!g.at(P(20, 60, 1)).has(CellFlag::Obstacle));
+    // Κάτω από την πλευρά y = 4 (x > 4): κόμβος y = 34 (0.6 mm) εμπόδιο, y = 33 ελεύθερος.
+    CHECK(g.at(P(70, 34, 0)).has(CellFlag::Obstacle) && !g.at(P(70, 33, 0)).has(CellFlag::Obstacle));
+    // Εσωτερική γωνία (4,4): (3.6, 3.6) απέχει 0.566 mm < 0.629 → εμπόδιο· (3.5, 3.5) 0.707 → ελεύθερο.
+    CHECK(g.at(P(36, 36, 0)).has(CellFlag::Obstacle) && !g.at(P(35, 35, 0)).has(CellFlag::Obstacle));
+}
+
 int main() {
     static_assert(sizeof(GridCell) == 12);
     test_conversion();
@@ -187,6 +210,7 @@ int main() {
     test_through_hole();
     test_clearance_bounds();
     test_edge_and_conflicts();
+    test_polygon_outline();
     std::puts(failures ? "FAILED" : "OK");
     return failures ? 1 : 0;
 }

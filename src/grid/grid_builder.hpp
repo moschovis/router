@@ -24,6 +24,14 @@
 //     Obstacle, ώστε κάθε pad να είναι προσβάσιμο ακόμη και σε fine pitch.
 //   via: ViaForbidden σε όλα τα layers μέσα σε  pad ⊕ (via_d/2 + clearance).
 //
+// ─── Περίγραμμα (edge keepout) ───────────────────────────────────────────────
+// Το περίγραμμα είναι πολύγωνο (Board::outline_polygon, ή το ορθογώνιο outline).
+// Obstacle:      κόμβοι εκτός πολυγώνου ή σε απόσταση < m_t από κάποια πλευρά,
+//                m_t = ⌈√((edge + ⌈w/2⌉)² + step²/2)⌉ (βλ. edge_track_margin)
+// ViaForbidden:  το ίδιο με m_v = edge + ⌈via_d/2⌉ (το via είναι κύκλος στον κόμβο)
+// Το step²/2 καλύπτει τα τμήματα ανάμεσα σε κόμβους κοντά σε κορυφές (π.χ.
+// εσωτερική γωνία ενός L-shaped board), όπως και στο clearance μεταξύ nets.
+//
 // ─── Διαγώνιες κινήσεις ──────────────────────────────────────────────────────
 // Ένα ευθύγραμμο τμήμα ανάμεσα σε δύο ελεύθερους κόμβους δεν πρέπει να "κόβει"
 // την περιοχή. Για ορθογώνια (axis-aligned, πλευρά > step) αυτό ισχύει για
@@ -76,6 +84,13 @@ public:
 
     /// Επέκταση ασφαλείας ακτίνας για κύκλο ακτίνας R (sagitta διαγώνιας χορδής).
     [[nodiscard]] static Coord chord_margin(Coord radius, Coord step) noexcept;
+
+    /// Ελάχιστη απόσταση κόμβου track από το περίγραμμα (βλ. σχόλιο στην αρχή).
+    [[nodiscard]] static Coord edge_track_margin(const DesignRules& r, Coord step) noexcept;
+    /// Ελάχιστη απόσταση κέντρου via από το περίγραμμα.
+    [[nodiscard]] static Coord edge_via_margin(const DesignRules& r) noexcept;
+    /// Οι κορυφές του περιγράμματος: το πολύγωνο του board ή οι 4 γωνίες του outline.
+    [[nodiscard]] static std::vector<Point> outline_vertices(const Board& b);
 
     /// ⌊√n⌋ για n ≥ 0, ακριβές σε όλο το εύρος int64.
     [[nodiscard]] static Wide isqrt(Wide n) noexcept;

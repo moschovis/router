@@ -13,6 +13,58 @@ namespace {
 /// ⌈a/2⌉ για a ≥ 0.
 constexpr Coord half_up(Coord a) noexcept { return a / 2 + a % 2; }
 
+/// dist² σημείου–τμήματος (double: οι τιμές φτάνουν ~10¹⁸ nm², το σφάλμα είναι
+/// της τάξης του 10⁻⁴ nm και δεν επηρεάζει τη σύγκριση με το m²).
+double seg_dist2(double px, double py, Point a, Point b) noexcept {
+    const double ax = double(a.x), ay = double(a.y);
+    const double dx = double(b.x) - ax, dy = double(b.y) - ay;
+    const double L2 = dx * dx + dy * dy;
+    double t = L2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / L2 : 0.0;
+    t = std::clamp(t, 0.0, 1.0);
+    const double qx = ax + t * dx - px, qy = ay + t * dy - py;
+    return qx * qx + qy * qy;
+}
+
+/// 1 για κάθε κόμβο (x, y) εκτός του πολυγώνου ή σε απόσταση < m από πλευρά του.
+std::vector<std::uint8_t> keepout_mask(const GridTransform& xf, Wide w, Wide h,
+                                       const std::vector<Point>& poly, Coord m) {
+    std::vector<std::uint8_t> mask(static_cast<std::size_t>(w * h), 0);
+    const std::size_t n = poly.size();
+
+    // (α) Εκτός πολυγώνου: even-odd ανά γραμμή του grid.
+    std::vector<double> xs;
+    for (Wide y = 0; y < h; ++y) {
+        const Coord Y = xf.to_nm_y(y);
+        xs.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            const Point a = poly[i], b = poly[(i + 1) % n];
+            if ((a.y <= Y) == (b.y <= Y)) continue;
+            xs.push_back(double(a.x) + double(Y - a.y) * double(b.x - a.x) / double(b.y - a.y));
+        }
+        std::sort(xs.begin(), xs.end());
+        for (Wide x = 0; x < w; ++x) {
+            const double X = double(xf.to_nm_x(x));
+            const auto right = xs.end() - std::upper_bound(xs.begin(), xs.end(), X);
+            if (right % 2 == 0) mask[static_cast<std::size_t>(y * w + x)] = 1;
+        }
+    }
+
+    // (β) Ζώνη πλάτους m γύρω από κάθε πλευρά.
+    const double m2 = double(m) * double(m);
+    for (std::size_t i = 0; i < n; ++i) {
+        const Point a = poly[i], b = poly[(i + 1) % n];
+        const Wide x0 = std::max<Wide>(0, xf.floor_x(std::min(a.x, b.x) - m));
+        const Wide x1 = std::min<Wide>(w - 1, xf.ceil_x(std::max(a.x, b.x) + m));
+        const Wide y0 = std::max<Wide>(0, xf.floor_y(std::min(a.y, b.y) - m));
+        const Wide y1 = std::min<Wide>(h - 1, xf.ceil_y(std::max(a.y, b.y) + m));
+        for (Wide y = y0; y <= y1; ++y)
+            for (Wide x = x0; x <= x1; ++x)
+                if (seg_dist2(double(xf.to_nm_x(x)), double(xf.to_nm_y(y)), a, b) < m2)
+                    mask[static_cast<std::size_t>(y * w + x)] = 1;
+    }
+    return mask;
+}
+
 CellRange clamp(CellRange r, const Grid3D& g) noexcept {
     r.x0 = std::max<Wide>(r.x0, 0);
     r.y0 = std::max<Wide>(r.y0, 0);
@@ -80,6 +132,25 @@ Wide GridBuilder::isqrt(Wide n) noexcept {
     return r;
 }
 
+Coord GridBuilder::edge_track_margin(const DesignRules& r, Coord step) noexcept {
+    const Wide m = r.edge_clearance + half_up(r.track_width);
+    const Wide d2 = m * m + (Wide{step} * step + 1) / 2;
+    Wide s = isqrt(d2);
+    if (s * s < d2) ++s;
+    return s;
+}
+
+Coord GridBuilder::edge_via_margin(const DesignRules& r) noexcept {
+    return r.edge_clearance + half_up(r.via_diameter);
+}
+
+std::vector<Point> GridBuilder::outline_vertices(const Board& b) {
+    const auto poly = b.outline_polygon();
+    if (poly.size() >= 3) return {poly.begin(), poly.end()};
+    const Box& o = b.outline();
+    return {o.min, {o.max.x, o.min.y}, o.max, {o.min.x, o.max.y}};
+}
+
 Coord GridBuilder::chord_margin(Coord radius, Coord step) noexcept {
     if (radius <= 0) return 0;
     const double R = static_cast<double>(radius);
@@ -124,22 +195,17 @@ RoutingGrid GridBuilder::build() const {
     const Coord pad_e = rules.clearance + half_track;
     const Coord via_e = rules.clearance + half_up(rules.via_diameter);
 
-    // 1. Περιθώριο από το περίγραμμα. Νόμιμοι κόμβοι: όσοι απέχουν ≥ m από κάθε
-    //    πλευρά, δηλαδή δείκτες [⌈m/step⌉, last − ⌈m/step⌉] (last = δείκτης του
-    //    τελευταίου κόμβου, που μπορεί να απέχει < step από το max).
-    auto edge_band = [&](Coord m, CellFlag flag) {
-        const Wide lo_x = ceil_div(m, step_);
-        const Wide lo_y = ceil_div(m, step_);
-        const Wide hi_x = xf.floor_x(outline.max.x - m);
-        const Wide hi_y = xf.floor_y(outline.max.y - m);
+    // 1. Περίγραμμα: εκτός πολυγώνου ή μέσα στο περιθώριο → Obstacle / ViaForbidden.
+    const std::vector<Point> poly = outline_vertices(b);
+    const auto edge_band = [&](Coord m, CellFlag flag) {
+        const std::vector<std::uint8_t> mask = keepout_mask(xf, w, h, poly, m);
         for (std::size_t z = 0; z < L; ++z)
             for (Wide y = 0; y < h; ++y)
                 for (Wide x = 0; x < w; ++x)
-                    if (x < lo_x || x > hi_x || y < lo_y || y > hi_y)
-                        g.at(at(x, y, z)).set(flag);
+                    if (mask[static_cast<std::size_t>(y * w + x)]) g.at(at(x, y, z)).set(flag);
     };
-    edge_band(rules.edge_clearance + half_track, CellFlag::Obstacle);
-    edge_band(rules.edge_clearance + half_up(rules.via_diameter), CellFlag::ViaForbidden);
+    edge_band(edge_track_margin(rules, step_), CellFlag::Obstacle);
+    edge_band(edge_via_margin(rules), CellFlag::ViaForbidden);
 
     // 2. Pads: πρώτα clearance και core σε κάθε layer του pad.
     for (const Pad& pad : b.pads()) {

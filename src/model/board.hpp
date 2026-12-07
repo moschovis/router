@@ -112,7 +112,7 @@ struct DesignRules {
     Coord clearance      = mm(0.20);  ///< track–track και track–pad
     Coord via_diameter   = mm(0.6);
     Coord via_drill      = mm(0.3);
-    Coord edge_clearance = mm(0.3);   ///< απόσταση από το περίγραμμα
+    Coord edge_clearance = mm(0.5);   ///< χαλκός (track/via) ↔ περίγραμμα board (edge cuts)
     Coord grid_step      = mm(0.1);
 
     friend bool operator==(const DesignRules&, const DesignRules&) = default;
@@ -128,10 +128,25 @@ public:
     explicit Board(Box outline, DesignRules rules = {}) : outline_{outline}, rules_{rules} {}
 
     // -- Διαστάσεις και κανόνες ---------------------------------------------
+    /// Bounding box του περιγράμματος (ορίζει και την έκταση του grid).
     [[nodiscard]] const Box&         outline() const noexcept { return outline_; }
+    /// Το περίγραμμα ως πολύγωνο (κορυφές χωρίς επανάληψη της πρώτης). Κενό =
+    /// ορθογώνιο ίσο με το outline().
+    [[nodiscard]] std::span<const Point> outline_polygon() const noexcept { return outline_poly_; }
     [[nodiscard]] Coord              width() const noexcept { return outline_.width(); }
     [[nodiscard]] Coord              height() const noexcept { return outline_.height(); }
-    void                             set_outline(const Box& b) noexcept { outline_ = b; }
+    /// Ορθογώνιο περίγραμμα (καθαρίζει τυχόν πολύγωνο).
+    void set_outline(const Box& b) noexcept { outline_ = b; outline_poly_.clear(); }
+    /// Πολυγωνικό περίγραμμα (≥ 3 κορυφές)· το outline() γίνεται το bbox του.
+    /// Η τελευταία κορυφή αφαιρείται αν ισούται με την πρώτη (κλειστό path του DSN).
+    void set_outline_polygon(std::vector<Point> pts) {
+        if (pts.size() >= 2 && pts.front() == pts.back()) pts.pop_back();
+        if (pts.size() < 3) throw std::invalid_argument("pcb::Board: outline polygon needs >= 3 vertices");
+        Box bb{pts[0], pts[0]};
+        for (const Point& p : pts) bb = bb.united(Box{p, p});
+        outline_ = bb;
+        outline_poly_ = std::move(pts);
+    }
 
     [[nodiscard]] const DesignRules& rules() const noexcept { return rules_; }
     [[nodiscard]] DesignRules&       rules() noexcept { return rules_; }
@@ -292,6 +307,7 @@ private:
     }
 
     Box                outline_{};
+    std::vector<Point> outline_poly_{};
     DesignRules        rules_{};
     std::vector<Layer> layers_;
     std::vector<Net>   nets_;

@@ -67,6 +67,8 @@ AStar::HeapNode AStar::heap_pop() noexcept {
 // Κόστη
 // ---------------------------------------------------------------------------
 
+// Τα step_cost / heuristic / relax ορίζονται εδώ, στο ίδιο translation unit με
+// το search(), ώστε ο compiler να τα κάνει inline στο inner loop.
 float AStar::step_cost(CellIndex to, float base) const noexcept {
     const GridCell& c = grid_.at(to);
     return (base + costs_.history_factor * static_cast<float>(c.history_cost)) *
@@ -83,12 +85,12 @@ float AStar::heuristic(std::int32_t x, std::int32_t y) const noexcept {
     return costs_.ortho * static_cast<float>(hi - lo) + d * static_cast<float>(lo);
 }
 
-void AStar::relax(CellIndex from, float g_from, CellIndex to, float base, float mult) noexcept {
+inline void AStar::relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y,
+                         float base, float mult) noexcept {
     const float ng = g_from + step_cost(to, base) * mult;
     if (ng < state_.g(to)) {
         state_.visit(to, ng, from);
-        const GridPos p = grid_.pos(to);
-        heap_push({ng + heuristic(p.x, p.y), ng, to});
+        heap_push({ng + heuristic(x, y), ng, to});
     }
 }
 
@@ -143,23 +145,24 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         // έλεγχο corner cutting των διαγωνίων.
         bool open_xm = false, open_xp = false, open_ym = false, open_yp = false;
         const CellIndex xm{ci - 1}, xp{ci + 1}, ym{ci - sy}, yp{ci + sy};
-        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, costs_.ortho); }
-        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, costs_.ortho); }
-        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, costs_.ortho); }
-        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, costs_.ortho); }
+        const float o = costs_.ortho;
+        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, o); }
+        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, o); }
+        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, o); }
+        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, o); }
 
         // Διαγώνιες: μόνο αν και οι δύο ορθογώνιοι γείτονες είναι ανοιχτοί (no
         // corner cutting). Η απόσταση από tracks άλλων nets ελέγχεται από το halo.
         if (costs_.allow_diagonal) {
-            const auto diag = [&](bool oa, bool ob, CellIndex to) {
+            const auto diag = [&](bool oa, bool ob, CellIndex to, std::int32_t x, std::int32_t y) {
                 if (!oa || !ob) return;
                 if (!grid_.at(to).passable_for(net)) return;
-                relax(cur.cell, cur.g, to, costs_.diag);
+                relax(cur.cell, cur.g, to, x, y, costs_.diag);
             };
-            diag(open_xm, open_ym, CellIndex{ci - 1 - sy});
-            diag(open_xp, open_ym, CellIndex{ci + 1 - sy});
-            diag(open_xm, open_yp, CellIndex{ci - 1 + sy});
-            diag(open_xp, open_yp, CellIndex{ci + 1 + sy});
+            diag(open_xm, open_ym, CellIndex{ci - 1 - sy}, p.x - 1, p.y - 1);
+            diag(open_xp, open_ym, CellIndex{ci + 1 - sy}, p.x + 1, p.y - 1);
+            diag(open_xm, open_yp, CellIndex{ci - 1 + sy}, p.x - 1, p.y + 1);
+            diag(open_xp, open_yp, CellIndex{ci + 1 + sy}, p.x + 1, p.y + 1);
         }
 
         // Vias: z ± 1 στο ίδιο (x, y).
@@ -170,9 +173,9 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
             if (!there.passable_for(net)) return;
             const bool own_pin = here.has(CellFlag::Pin) && there.has(CellFlag::Pin) &&
                                  here.owner == net && there.owner == net;
-            if (own_pin) { relax(cur.cell, cur.g, to, costs_.via); return; }  // μέσα από την οπή
+            if (own_pin) { relax(cur.cell, cur.g, to, p.x, p.y, costs_.via); return; }  // μέσα από την οπή
             if (here.has(CellFlag::ViaForbidden) || there.has(CellFlag::ViaForbidden)) return;
-            relax(cur.cell, cur.g, to, costs_.via, via_penalty(cur.cell, to));
+            relax(cur.cell, cur.g, to, p.x, p.y, costs_.via, via_penalty(cur.cell, to));
         };
         if (z > 0) via(CellIndex{ci - sz});
         if (z + 1 < L) via(CellIndex{ci + sz});

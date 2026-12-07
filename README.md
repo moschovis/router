@@ -123,20 +123,28 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Optional: `-DPCB_SANITIZE=ON` builds with AddressSanitizer and UBSan.
+| CMake option              | default | effect |
+|---------------------------|---------|--------|
+| `PCB_BUILD_TESTS`         | ON      | build the test suites and register them with `ctest` |
+| `BUILD_BENCHMARKS`        | ON      | add `benchmark_test` (routes `boards/sample.dsn` with the real CLI) |
+| `PCB_SANITIZE`            | OFF     | AddressSanitizer + UBSan (GCC/Clang on Linux/macOS) |
+| `PCB_WARNINGS_AS_ERRORS`  | OFF     | `-Werror` / `/WX` |
 
-> So far the project has been built with GCC 14 (MSYS2, Windows) by calling the compiler directly
-> with the same flags as the CMake targets. The CMake build itself is newer and less tested. Bug
-> reports are welcome.
+`ctest -L unit`, `-L integration` and `-L benchmark` run one group at a time.
+
+> Verified so far: CMake 4.5 + Ninja + GCC 14 (MSYS2, Windows) configures and builds with zero
+> warnings, and all 6 suites pass. Clang is supported by the build files but hasn't been run yet.
 
 ## Usage
 
 ```
-autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--no-optimize]
+autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
+                 [--edge-clearance MM] [--no-optimize]
 
-  --grid-res MM   grid step in mm (default: from the DSN, else 0.1)
-  --max-iters N   PathFinder iterations (default: 50)
-  --no-optimize   skip post-route smoothing / via removal
+  --grid-res MM        grid step in mm (default: from the DSN, else 0.1)
+  --max-iters N        PathFinder iterations (default: 50)
+  --edge-clearance MM  copper to board outline in mm (default: 0.5)
+  --no-optimize        skip post-route smoothing / via removal
 ```
 
 Exit codes: `0` everything routed cleanly, `2` SES written but some nets are unrouted or still
@@ -147,10 +155,10 @@ in conflict, `1` error (bad arguments, I/O or an invalid DSN, reported with line
 | suite                  | what it covers |
 |------------------------|----------------|
 | `dsn_parser_test`      | lexer, units, KiCad-style DSN, error positions |
-| `grid_test`            | indexing, O(1) search reset, pad rasterisation, clearance edge cases |
-| `router_test`          | 2-pin and 3-pin routes, forced via crossing, nets sharing a 0.8 mm corridor, optimizer cases |
+| `grid_test`            | indexing, O(1) search reset, pad rasterisation, edge keepout on rectangular and L-shaped outlines |
+| `router_test`          | 2-pin and 3-pin routes, forced via crossing, nets sharing a 0.8 mm corridor, traces hugging the board edge and a concave corner, optimizer cases, **zero heap allocations** in the A* loop (counted with a replaced `operator new`) |
 | `e2e_test`             | full DSN → SES pipeline, output re-parsed and checked |
-| `benchmark_test`       | runs the real binary on `boards/sample.dsn`, then an **independent DRC** on the SES geometry against the true pad shapes, plus connectivity of every net |
+| `benchmark_test`       | runs the real binary on `boards/sample.dsn`, then an **independent DRC** on the SES geometry (track/via/pad spacing and distance to the board outline) against the true pad shapes, plus connectivity of every net |
 | `model_compile_check`  | board model compiles and behaves |
 
 ## Project layout
@@ -170,8 +178,8 @@ boards/     sample boards
 
 ## Known limitations (good first contributions)
 
-- **Board edge:** tracks keep the edge clearance through the grid, but the DRC test doesn't check
-  them against the edge yet.
+- **Board outline:** a single outline polygon is supported (holes/cutouts inside the board are not
+  yet keepouts).
 - **Pad shapes:** polygon and rotated pads are approximated by their bounding box, which is
   conservative.
 - **Layers and rules:** two-layer boards are the tested case. There is one set of rules per board;
@@ -183,7 +191,8 @@ boards/     sample boards
 
 - [ ] Confirm KiCad round-trip on real projects
 - [ ] Per-net-class widths and clearances
-- [ ] Board-edge DRC check and polygon pads
+- [x] Board-edge keepout (polygon outlines, 0.5 mm default) with DRC check
+- [ ] Polygon pads and board cutouts
 - [ ] Parallel net routing (the search state is already per-thread ready)
 - [ ] Larger benchmark boards and published timings
 

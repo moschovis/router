@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
 #include "dsn/dsn_parser.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -478,6 +479,17 @@ private:
         }
         if (!outline) throw DsnError("no (boundary ...) in (structure ...)", eof);
         board.set_outline(*outline);
+        // Ένα μόνο "pcb" path με ≥ 3 κορυφές = το πραγματικό σχήμα του board
+        // (π.χ. L-shape), για το edge keepout. Αλλιώς μένει το bbox.
+        const auto pcb_paths = std::count_if(boundaries_.begin(), boundaries_.end(),
+                                             [](const BoundaryDef& b) { return b.is_pcb; });
+        if (pcb_paths == 1) {
+            const auto it = std::find_if(boundaries_.begin(), boundaries_.end(),
+                                         [](const BoundaryDef& b) { return b.is_pcb; });
+            std::vector<Point> pts = it->points;
+            if (pts.size() >= 2 && pts.front() == pts.back()) pts.pop_back();
+            if (pts.size() >= 3) board.set_outline_polygon(std::move(pts));
+        }
 
         DesignRules& r = board.rules();
         if (track_width_) r.track_width = *track_width_;
