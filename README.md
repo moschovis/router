@@ -6,11 +6,11 @@
 $ autorouter boards/sample.dsn -o sample.ses
 
 grid        451 x 351 x 2
-timing      parse 0.4 ms | grid 5.3 ms | route 590.5 ms | optimize 88.3 ms | export 3.7 ms | total 688.3 ms
-routed      13 / 13 nets in 4 iteration(s), 0 conflict cell(s)
-wires       26 path(s), 71 segment(s), 336.057 mm total length
-vias        7
-optimizer   40 shortcut(s), 0 corner(s) mitered, vias 7 -> 7, cost 3434.5 -> 3430.6
+timing      parse 0.2 ms | grid 3.9 ms | route 234.4 ms | optimize 61.7 ms | export 0.2 ms | total 300.4 ms
+routed      13 / 13 nets in 2 iteration(s), 0 conflict cell(s)
+wires       29 path(s), 86 segment(s), 350.566 mm total length
+vias        11
+optimizer   52 shortcut(s), 0 corner(s) mitered, vias 11 -> 11, cost 3953.7 -> 3952.4
 ```
 
 That's a real run on the included sample board: a 2×5 pin header, an SOIC-8, a DIP-8 and two
@@ -79,9 +79,11 @@ the back side really are on the back side.
   the nearest unconnected pin.
 
 ### PathFinder negotiated congestion
-In the first pass every net takes its shortest path, even through other nets. Shared space then
-gets steadily more expensive, through a *present* cost that grows each round and a *history* cost
-that remembers trouble spots. Only the nets in conflict are ripped up and rerouted. Nets that
+In the first pass every net takes its cheapest path; it may still cross other nets, but already
+pays a stiff *present* cost to do so, so most conflicts never happen. Shared space then gets
+steadily more expensive, through a present cost that grows each round and a *history* cost that
+compounds (×1.4 per round) on spots that stay contested. Within 4 cells of a pin the layer
+direction bias is lifted, so nets can escape their pads cleanly. Only the nets in conflict are ripped up and rerouted. Nets that
 would cross end up working out among themselves who takes a via.
 (McMurchie & Ebeling, *PathFinder*, 1995.)
 

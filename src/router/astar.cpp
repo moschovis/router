@@ -12,7 +12,8 @@ using grid::GridCell;
 using grid::GridPos;
 
 AStar::AStar(const Grid3D& grid, SearchCosts costs)
-    : grid_{grid}, costs_{costs}, state_{grid.size()}, target_mark_(grid.size(), 0u) {
+    : grid_{grid}, costs_{costs}, state_{grid.size()}, target_mark_(grid.size(), 0u),
+      escape_mark_(std::size_t{grid.width()} * grid.height(), 0u) {
     // Αρχική χωρητικότητα: αρκετή για τις περισσότερες αναζητήσεις, ώστε το
     // heap να μη μεγαλώνει καν στο warm-up. Αν χρειαστεί, μεγαλώνει μία φορά
     // και η χωρητικότητα κρατιέται για τις επόμενες αναζητήσεις.
@@ -63,6 +64,28 @@ AStar::HeapNode AStar::heap_pop() noexcept {
     return top;
 }
 
+void AStar::set_terminals(std::span<const CellIndex> pins) noexcept {
+    const std::int32_t r = costs_.escape_radius;
+    escape_active_ = r > 0 && !pins.empty();
+    if (!escape_active_) return;
+    if (++escape_token_ == 0) {
+        std::fill(escape_mark_.begin(), escape_mark_.end(), 0u);
+        escape_token_ = 1;
+    }
+    const auto W = static_cast<std::int32_t>(grid_.width()), H = static_cast<std::int32_t>(grid_.height());
+    for (const CellIndex c : pins) {
+        const GridPos p = grid_.pos(c);
+        for (std::int32_t dy = -r; dy <= r; ++dy) {
+            const std::int32_t y = p.y + dy;
+            if (y < 0 || y >= H) continue;
+            const std::int32_t w = r - (dy < 0 ? -dy : dy);  // ρόμβος Manhattan
+            const std::int32_t x0 = std::max(0, p.x - w), x1 = std::min(W - 1, p.x + w);
+            std::uint32_t* row = escape_mark_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(W);
+            for (std::int32_t x = x0; x <= x1; ++x) row[x] = escape_token_;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Κόστη
 // ---------------------------------------------------------------------------
@@ -105,7 +128,11 @@ float AStar::heuristic(std::int32_t x, std::int32_t y, std::size_t z) const noex
     const LayerHeuristic& l = lh_[z];
     if (!l.any) return leave;  // κανένα target σε αυτό το layer: via σίγουρα
     // Παραμονή στο layer: κόστη με το direction bias του, ως τα targets του layer.
-    const float stay = planar_lb(gap(x, l.x0, l.x1), gap(y, l.y0, l.y1), l.h, l.v, l.d, diag);
+    // Τα τελευταία ≤ r κελιά ανά άξονα είναι ζώνη escape: εκεί τα φθηνότερα κόστη.
+    const std::int32_t gx = gap(x, l.x0, l.x1), gy = gap(y, l.y0, l.y1), r = h_escape_;
+    const std::int32_t ox = std::max(0, gx - r), oy = std::max(0, gy - r);
+    float stay = planar_lb(ox, oy, l.h, l.v, l.d, diag);
+    if (r > 0) stay += planar_lb(gx - ox, gy - oy, h_ortho_, h_ortho_, h_diag_, diag);
     return std::min(stay, leave);
 }
 
@@ -143,6 +170,7 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
     h_diag_ = std::min(costs_.diag * std::min(1.0f, 0.5f * (1.0f + f)), 2.0f * h_ortho_);
     const std::size_t nl = std::min<std::size_t>(grid_.layers(), lh_.size());
     h_via_ = nl > 1 ? std::max(0.0f, costs_.via) : std::numeric_limits<float>::infinity();
+    h_escape_ = escape_active_ ? costs_.escape_radius : 0;
     for (std::size_t z = 0; z < nl; ++z) {
         const SearchCosts::Moves mv = costs_.moves(z);
         lh_[z] = LayerHeuristic{};
@@ -183,7 +211,13 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         const GridPos p = grid_.pos(cur.cell);
         const std::uint32_t ci = cur.cell.value();
         const std::size_t z = p.layer.index();
-        const SearchCosts::Moves mv = costs_.moves(z);  // direction bias του layer
+        // Direction bias του layer, εκτός από τη ζώνη pin escape (κόστη χωρίς bias).
+        const LayerHeuristic& lz = lh_[z];
+        const bool escape = escape_active_ &&
+                            escape_mark_[static_cast<std::size_t>(p.y) * static_cast<std::size_t>(W) +
+                                         static_cast<std::size_t>(p.x)] == escape_token_;
+        const SearchCosts::Moves mv = escape ? SearchCosts::Moves{costs_.ortho, costs_.ortho, costs_.diag}
+                                             : SearchCosts::Moves{lz.h, lz.v, lz.d};
 
         // Ορθογώνιες κινήσεις. Οι περάσιμοι γείτονες κρατιούνται για τον
         // έλεγχο corner cutting των διαγωνίων.

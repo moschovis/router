@@ -439,16 +439,20 @@ static void test_astar_zero_alloc() {
 // 7b. Βελτιστότητα του layer-aware heuristic: σε τυχαία grids με εμπόδια,
 //     ViaForbidden, direction bias και διάφορα κόστη via, το κόστος της
 //     διαδρομής του A* πρέπει να ισούται με αυτό ενός brute-force Dijkstra.
-static double move_cost(const Grid3D& g, const SearchCosts& c, CellIndex a, CellIndex b) {
+//     Με ζώνες pin escape: το πολύ (wrong_way − 1) · 2r ανά πηγή ακριβότερη.
+//     `zone` (W·H, προαιρετικό): κελιά escape, όπου η κίνηση δεν έχει bias.
+static double move_cost(const Grid3D& g, const SearchCosts& c, CellIndex a, CellIndex b,
+                        const std::vector<char>* zone = nullptr) {
     const GridPos p = g.pos(a), q = g.pos(b);
     if (p.layer != q.layer) return c.via;
-    const auto mv = c.moves(p.layer.index());
+    const bool esc = zone && (*zone)[std::size_t(p.y) * g.width() + std::size_t(p.x)];
+    const auto mv = esc ? SearchCosts::Moves{c.ortho, c.ortho, c.diag} : c.moves(p.layer.index());
     if (p.x != q.x && p.y != q.y) return mv.d;
     return p.x != q.x ? mv.h : mv.v;
 }
 
 static double dijkstra(const Grid3D& g, const SearchCosts& c, std::span<const CellIndex> src,
-                       std::span<const CellIndex> dst) {
+                       std::span<const CellIndex> dst, const std::vector<char>* zone = nullptr) {
     std::vector<double> dist(g.size(), INFINITY);
     std::vector<char> is_dst(g.size(), 0);
     for (CellIndex t : dst) is_dst[t.index()] = 1;
@@ -478,7 +482,7 @@ static double dijkstra(const Grid3D& g, const SearchCosts& c, std::span<const Ce
                 if (!open(p.x + dx, p.y + dy, z)) continue;
                 if (dx && dy && (!c.allow_diagonal || !open(p.x + dx, p.y, z) || !open(p.x, p.y + dy, z))) continue;
                 const CellIndex n = at(p.x + dx, p.y + dy, z);
-                push(d + move_cost(g, c, cur, n), n);
+                push(d + move_cost(g, c, cur, n, zone), n);
             }
         for (int dz : {-1, 1}) {
             const auto nz = static_cast<std::int64_t>(z) + dz;
@@ -494,7 +498,9 @@ static double dijkstra(const Grid3D& g, const SearchCosts& c, std::span<const Ce
 static void test_astar_optimal_with_bias() {
     std::uint32_t seed = 12345;
     const auto rnd = [&](std::uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
-    std::size_t trials = 0, mismatches = 0, unreachable = 0;
+    std::size_t trials = 0, mismatches = 0, unreachable = 0, esc_trials = 0, esc_optimal = 0;
+    double esc_max_gap = 0;
+    for (const bool escape : {false, true})
     for (const float ww : {1.0f, 1.25f, 1.5f, 3.0f})
         for (const float via : {0.0f, 5.0f, 20.0f})
             for (const bool diag : {true, false})
@@ -511,6 +517,7 @@ static void test_astar_optimal_with_bias() {
                     c.allow_diagonal = diag;
                     c.preferred[0] = Direction::Horizontal;
                     c.preferred[1] = Direction::Vertical;
+                    c.escape_radius = 3;
                     const auto free_cell = [&](int layer) {
                         for (;;) {
                             const std::uint32_t z = layer >= 0 ? std::uint32_t(layer) : rnd(2);
@@ -524,9 +531,24 @@ static void test_astar_optimal_with_bias() {
                     if (rep % 2) src.push_back(free_cell(-1));
 
                     AStar astar{g, c};
+                    std::vector<char> zone;
+                    if (escape) {
+                        std::vector<CellIndex> pins = src;
+                        pins.insert(pins.end(), dst.begin(), dst.end());
+                        astar.set_terminals(pins);
+                        zone.assign(std::size_t(g.width()) * g.height(), 0);
+                        for (CellIndex t : pins) {
+                            const GridPos tp = g.pos(t);
+                            for (std::int32_t y = 0; y < std::int32_t(g.height()); ++y)
+                                for (std::int32_t x = 0; x < std::int32_t(g.width()); ++x)
+                                    if (std::abs(x - tp.x) + std::abs(y - tp.y) <= c.escape_radius)
+                                        zone[std::size_t(y) * g.width() + std::size_t(x)] = 1;
+                        }
+                    }
+                    const std::vector<char>* zp = escape ? &zone : nullptr;
                     std::vector<CellIndex> path;
                     const CellIndex found = astar.search(NetId{0}, src, dst, path);
-                    const double best = dijkstra(g, c, src, dst);
+                    const double best = dijkstra(g, c, src, dst, zp);
                     ++trials;
                     if (!found.valid()) {
                         unreachable += std::isinf(best);
@@ -534,13 +556,25 @@ static void test_astar_optimal_with_bias() {
                         continue;
                     }
                     double cost = 0;
-                    for (std::size_t k = 1; k < path.size(); ++k) cost += move_cost(g, c, path[k - 1], path[k]);
-                    if (std::fabs(cost - best) > 1e-3 * std::max(1.0, best)) {
+                    for (std::size_t k = 1; k < path.size(); ++k) cost += move_cost(g, c, path[k - 1], path[k], zp);
+                    if (escape) {
+                        // Bounded suboptimality (βλ. astar.hpp): ποτέ φθηνότερο από
+                        // το βέλτιστο, ποτέ ακριβότερο από το φράγμα.
+                        const double bound = (ww - 1.0) * c.ortho * 2.0 * c.escape_radius * double(src.size());
+                        ++esc_trials;
+                        esc_optimal += cost <= best + 1e-3;
+                        esc_max_gap = std::max(esc_max_gap, cost - best);
+                        if (cost < best - 1e-3 || cost > best + bound + 1e-3) {
+                            ++mismatches;
+                            std::printf("  escape: A* %.4f vs Dijkstra %.4f, bound %.2f\n", cost, best, bound);
+                        }
+                    } else if (std::fabs(cost - best) > 1e-3 * std::max(1.0, best)) {
                         ++mismatches;
                         std::printf("  A* %.4f vs Dijkstra %.4f (ww %.2f via %.0f diag %d)\n", cost, best, ww, via, diag);
                     }
                 }
-    std::printf("  A* optimality: %zu trials (%zu unreachable), %zu mismatches\n", trials, unreachable, mismatches);
+    std::printf("  A* optimality: %zu trials (%zu unreachable), %zu mismatches; with pin escape %zu/%zu optimal, "
+                "max excess %.2f\n", trials, unreachable, mismatches, esc_optimal, esc_trials, esc_max_gap);
     CHECK(mismatches == 0);
     CHECK(unreachable < trials / 2);
 }

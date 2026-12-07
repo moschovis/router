@@ -2,6 +2,7 @@
 #include "router/pathfinder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 
 namespace pcb::router {
@@ -35,12 +36,17 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
     sources_.assign(task.pins[0].begin(), task.pins[0].end());
     pin_done_[0] = 1;
 
+    terminals_.clear();
+    for (const auto& pc : task.pins) terminals_.insert(terminals_.end(), pc.begin(), pc.end());
+    astar_.set_terminals(terminals_);
+
     for (std::size_t remaining = n - 1; remaining > 0; --remaining) {
         targets_.clear();
         for (std::size_t i = 0; i < n; ++i)
             if (!pin_done_[i]) targets_.insert(targets_.end(), task.pins[i].begin(), task.pins[i].end());
 
         const CellIndex hit = astar_.search(task.net, sources_, targets_, path_);
+        expanded_ += astar_.last_expanded();
         if (!hit) {
             finalize_route(rg_.grid, out);
             return false;
@@ -105,9 +111,15 @@ RouteResult PathFinder::run() {
     occ_.set_present_factor(present);
     astar_.set_congestion(occ_.track_halo(), occ_.via_halo(), present);
 
+    using Clock = std::chrono::steady_clock;
+    auto t_iter = Clock::now();
+    IterationStats it{};
+    expanded_ = 0;
+
     // Iteration 1: όλα τα nets.
     for (std::size_t i = 0; i < tasks.size(); ++i)
         if (route_net(tasks[i], res.routes[i])) occ_.add(res.routes[i], +1);
+    it.rerouted = tasks.size();
     res.iterations = 1;
 
     for (;;) {
@@ -116,14 +128,22 @@ RouteResult PathFinder::run() {
         for (const NetRoute& r : res.routes)
             if (r.routed) occ_.conflict_cells(r, conflict_cells_);
         res.conflicts = conflict_cells_.size();
+        it.conflicts = res.conflicts;
+        it.expanded = expanded_;
+        it.ms = std::chrono::duration<double, std::milli>(Clock::now() - t_iter).count();
+        res.trace.push_back(it);
         if (res.conflicts == 0 || res.iterations >= opt_.max_iterations) break;
+        t_iter = Clock::now();
+        it = IterationStats{};
+        expanded_ = 0;
 
         // History: μόνιμη ποινή στους κόμβους που παραμένουν σε conflict.
         for (const CellIndex c : conflict_cells_) {
             GridCell& cell = rg_.grid.at(c);
-            const unsigned h = cell.history_cost + unsigned{opt_.history_increment};
+            const float h = static_cast<float>(cell.history_cost) * opt_.history_growth +
+                            static_cast<float>(opt_.history_increment);
             cell.history_cost = static_cast<std::uint16_t>(
-                std::min<unsigned>(h, std::numeric_limits<std::uint16_t>::max()));
+                std::min(h + 0.5f, static_cast<float>(std::numeric_limits<std::uint16_t>::max())));
         }
         present *= opt_.present_growth;
         occ_.set_present_factor(present);  // O(1): κανένα πέρασμα σε όλο το grid
@@ -136,6 +156,7 @@ RouteResult PathFinder::run() {
             if (r.routed && occ_.conflicts(r) == 0) continue;
             if (r.routed) occ_.add(r, -1);
             if (route_net(tasks[i], r)) occ_.add(r, +1);
+            ++it.rerouted;
         }
     }
 

@@ -26,8 +26,17 @@ struct NetRoute {
     std::size_t                         vias = 0;   ///< πλήθος αλλαγών layer που είναι via
 };
 
+/// Στατιστικά ενός PathFinder iteration (διάγνωση σύγκλισης).
+struct IterationStats {
+    std::size_t rerouted  = 0;   ///< nets που δρομολογήθηκαν σε αυτό το iteration
+    std::size_t conflicts = 0;   ///< κόμβοι σε conflict στο τέλος του
+    std::size_t expanded  = 0;   ///< κόμβοι που επέκτεινε το A*
+    double      ms        = 0;
+};
+
 struct RouteResult {
     std::vector<NetRoute> routes;          ///< ένα ανά routable net
+    std::vector<IterationStats> trace;     ///< ένα ανά iteration
     int                   iterations = 0;
     std::size_t           conflicts  = 0;  ///< κόμβοι σε clearance conflict στο τέλος
     std::vector<NetId>    unroutable;      ///< nets χωρίς καμία διαδρομή

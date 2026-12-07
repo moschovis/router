@@ -6,7 +6,10 @@
 //   iteration 1: δρομολόγηση όλων των nets· επιτρέπονται conflicts, με κόστος
 //                present congestion.
 //   όσο υπάρχουν conflicts και iteration < max:
-//     • history_cost += history_increment στους κόμβους σε conflict
+//     • history_cost ← history_cost · history_growth + history_increment στους
+//       κόμβους σε conflict (γεωμετρική συσσώρευση: κόμβοι που μένουν σε
+//       conflict ακριβαίνουν γρήγορα, ώστε δύο nets να μην ανταλλάσσουν το ίδιο
+//       conflict σε διαδοχικά iterations)
 //     • present_factor *= present_growth
 //     • rip-up των nets με conflict και reroute τους
 //
@@ -30,9 +33,14 @@ namespace pcb::router {
 
 struct PathFinderOptions {
     int           max_iterations    = 50;
-    float         present_initial   = 0.5f;   ///< present_factor στο 1ο iteration
+    /// present_factor στο 1ο iteration. Υψηλό (4): ήδη από την 1η δρομολόγηση τα
+    /// nets αποφεύγουν τα halos των προηγούμενων, οπότε τα conflicts του 1ου
+    /// iteration είναι λίγα (sample.dsn: 2 αντί 5–6 iterations). Η κοινή χρήση
+    /// κελιών μένει επιτρεπτή, άρα η διαπραγμάτευση λειτουργεί όπως πριν.
+    float         present_initial   = 4.0f;
     float         present_growth    = 1.6f;   ///< πολλαπλασιαστής ανά iteration
     std::uint16_t history_increment = 1;      ///< αύξηση history ανά κόμβο σε conflict
+    float         history_growth    = 1.4f;   ///< πολλαπλασιαστής του υπάρχοντος history (1 = γραμμικό)
     SearchCosts   costs{};
 };
 
@@ -71,6 +79,8 @@ private:
     // Scratch buffers, επαναχρησιμοποιούνται σε κάθε net.
     std::vector<CellIndex>    sources_;
     std::vector<CellIndex>    targets_;
+    std::vector<CellIndex>    terminals_;
+    std::size_t               expanded_ = 0;  ///< A* expansions στο τρέχον iteration  ///< όλα τα pins του net (ζώνες pin escape)
     std::vector<CellIndex>    path_;
     std::vector<CellIndex>    conflict_cells_;
     std::vector<std::uint8_t> pin_done_;

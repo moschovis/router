@@ -33,6 +33,12 @@
 // F.Cu "φαινόταν" εξίσου κοντά από το B.Cu και το A* πλημμύριζε και τα δύο
 // layers πριν βρει τη διαδρομή.
 //
+// Pin escape: μέσα σε r κελιά από τα pins το bias δεν ισχύει. Για τα targets ο
+// όρος παραμονής το λαμβάνει υπόψη ακριβώς: P_z((g − r)⁺) + P_min(min(g, r)).
+// Ζώνες γύρω από pins-πηγές που η διαδρομή θα ξαναπεράσει δεν λαμβάνονται υπόψη:
+// το heuristic μπορεί εκεί να υπερεκτιμά κατά ≤ (wrong_way − 1) · ortho · 2r ανά
+// ζώνη, δηλ. η διαδρομή είναι το πολύ τόσο ακριβότερη από τη βέλτιστη.
+//
 // ─── Reset ανάμεσα σε αναζητήσεις / nets: O(1) ──────────────────────────────
 // Κανένα πέρασμα σε όλο το grid: visited/g/parent με epoch token
 // (SearchState::begin_search = ++token), targets με δικό τους token, heap με
@@ -79,6 +85,10 @@ struct SearchCosts {
     /// wrong_way = 1 ή preferred = Any → καμία προτίμηση.
     float wrong_way = 1.25f;
     std::array<Direction, LayerMask::kMaxLayers> preferred{};  ///< ανά layer· προεπιλογή Any
+    /// Pin escape: σε απόσταση Manhattan ≤ escape_radius κελιών από pin του net
+    /// (AStar::set_terminals) δεν εφαρμόζεται το bias, ώστε η έξοδος από το pad
+    /// να μην πληρώνει ποινή ή να σπρώχνεται σε via. 0 = απενεργοποιημένο.
+    std::int32_t escape_radius = 4;
     bool  allow_diagonal = true;
 
     /// Κόστη κινήσεων στο layer z: οριζόντια, κάθετη, διαγώνια.
@@ -112,6 +122,12 @@ public:
         via_halo_ = via_halo;
         present_factor_ = present_factor;
     }
+
+    /// Pins του net που δρομολογείται (πηγές και targets): γύρω τους ζώνη pin
+    /// escape χωρίς direction bias. O(pins · r²), μία φορά ανά net· κανένα
+    /// πέρασμα στο grid (token). clear_terminals() = καμία ζώνη.
+    void set_terminals(std::span<const CellIndex> pins) noexcept;
+    void clear_terminals() noexcept { escape_active_ = false; }
 
     [[nodiscard]] const SearchCosts& costs() const noexcept { return costs_; }
     void set_costs(const SearchCosts& c) noexcept { costs_ = c; }
@@ -176,6 +192,12 @@ private:
         float        h = 1.0f, v = 1.0f, d = 1.41421356f;
     };
     std::array<LayerHeuristic, LayerMask::kMaxLayers> lh_{};
+
+    // Ζώνες pin escape: 2D mark (x, y) με token, όπως τα targets.
+    std::vector<std::uint32_t> escape_mark_;
+    std::uint32_t              escape_token_ = 0;
+    bool                       escape_active_ = false;
+    std::int32_t               h_escape_ = 0;  ///< ακτίνα που λαμβάνει υπόψη το heuristic
 };
 
 }  // namespace pcb::router
