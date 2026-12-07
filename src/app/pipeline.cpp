@@ -3,6 +3,7 @@
 
 #include "dsn/dsn_parser.hpp"
 #include "grid/grid_builder.hpp"
+#include "router/optimizer.hpp"
 #include "router/pathfinder.hpp"
 
 #include <chrono>
@@ -42,8 +43,17 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     router::PathFinderOptions popt;
     popt.max_iterations = opt.max_iterations;
     router::PathFinder pf{board, rg, popt};
-    const router::RouteResult routed = pf.run();
+    router::RouteResult routed = pf.run();
     res.times.route_ms = ms_since(t0);
+
+    // 4. Post-route optimization (δεν αλλάζει conflicts: κάθε αλλαγή ελέγχεται)
+    t0 = Clock::now();
+    if (opt.optimize) {
+        router::OptimizerOptions oopt;
+        oopt.costs = popt.costs;
+        res.optimizer = router::optimize_routes(rg, pf.occupancy(), routed, oopt);
+    }
+    res.times.optimize_ms = ms_since(t0);
 
     res.nets_total = routed.routes.size();
     for (const auto& r : routed.routes) res.nets_routed += r.routed ? 1 : 0;
@@ -51,7 +61,7 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     res.conflicts = routed.conflicts;
     for (const NetId n : routed.unroutable) res.unroutable.push_back(board.net(n).name());
 
-    // 4. Export
+    // 5. Export
     t0 = Clock::now();
     ses::SesOptions sopt;
     sopt.session_name = opt.session_name;

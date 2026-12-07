@@ -1,8 +1,11 @@
 // Tests για A* και PathFinder.
 #include "grid/grid_builder.hpp"
 #include "router/astar.hpp"
+#include "router/optimizer.hpp"
 #include "router/pathfinder.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
@@ -67,6 +70,31 @@ static void check_route(const Board& b, const RoutingGrid& rg, const NetRoute& r
             if (seen.insert(n).second) stack.push_back(n);
     }
     for (const PadId p : pads) CHECK(seen.count(rg.pad_access[p.index()].value()) == 1);
+}
+
+
+// Κόμβοι διαφορετικών nets στο ίδιο layer απέχουν τουλάχιστον όσο ορίζουν οι
+// κανόνες (track–track, track–via, via–via). Επιστρέφει τις παραβιάσεις.
+static std::size_t node_clearance_violations(const RoutingGrid& rg, const Occupancy& occ,
+                                              const RouteResult& res) {
+    const auto& rad = occ.radii();
+    std::size_t bad = 0;
+    for (std::size_t i = 0; i < res.routes.size(); ++i)
+        for (std::size_t j = i + 1; j < res.routes.size(); ++j) {
+            const NetRoute& A = res.routes[i];
+            const NetRoute& B = res.routes[j];
+            for (const CellIndex a : A.cells)
+                for (const CellIndex b : B.cells) {
+                    const GridPos pa = rg.grid.pos(a), pb = rg.grid.pos(b);
+                    if (pa.layer != pb.layer) continue;
+                    const bool va = std::binary_search(A.via_cells.begin(), A.via_cells.end(), a);
+                    const bool vb = std::binary_search(B.via_cells.begin(), B.via_cells.end(), b);
+                    const Coord need = va && vb ? rad.via_via : (va || vb ? rad.track_via : rad.track_track);
+                    const Point qa = rg.xf.to_nm(pa), qb = rg.xf.to_nm(pb);
+                    if (dist2(qa, qb) < Wide{need} * need) ++bad;
+                }
+        }
+    return bad;
 }
 
 // 1. 2-pin trace: ευθεία + διαγώνιες, ελάχιστο πλήθος βημάτων (octile).
@@ -144,6 +172,115 @@ static void test_crossing_via() {
                     CHECK(!rg.grid.at(seg[k]).has(CellFlag::ViaForbidden));
                     CHECK(!rg.grid.at(seg[k - 1]).has(CellFlag::ViaForbidden));
                 }
+
+    // Clearance (όχι μόνο κοινά κελιά): track–track ≥ 0.45 mm, track–via ≥ 0.625 mm.
+    CHECK(node_clearance_violations(rg, pf.occupancy(), res) == 0);
+
+    // Ο optimizer κρατά το clearance και τη συνδεσιμότητα.
+    RouteResult opt = res;
+    const OptimizerStats st = optimize_routes(rg, pf.occupancy(), opt);
+    CHECK(st.cost_after <= st.cost_before && st.vias_after <= st.vias_before);
+    CHECK(node_clearance_violations(rg, pf.occupancy(), opt) == 0);
+    for (const NetRoute& r : opt.routes) check_route(b, rg, r);
+}
+
+// 3b. Δύο nets περνούν από τον ίδιο στενό διάδρομο (0.8 mm, ανάμεσα σε δύο
+//     through-hole "τοίχους" χωρίς net που φτάνουν ως τις άκρες, σε όλα τα layers).
+//     Χωρίς clearance θα έμεναν σε απόσταση 0.4 mm. Πρέπει να απέχουν ≥ w + c.
+static void test_parallel_clearance() {
+    Board b = make_board();
+    const NetId a = b.add_net("A"), c = b.add_net("B");
+    const auto wall = [&](const char* name, double y, double h) {
+        const Point ctr{mm(5), mm(y)};
+        b.add_pad({.pin = {name, "1"}, .position = ctr, .shape = Box::centered(ctr, mm(1), mm(h)),
+                   .layers = LayerMask::first_n(2)});
+    };
+    wall("W1", 1.6, 3.2);  // y 0 … 3.2   → ελεύθεροι κόμβοι από y = 3.6
+    wall("W2", 6.4, 3.2);  // y 4.8 … 8.0 → ελεύθεροι κόμβοι έως y = 4.4
+    smd(b, a, "J1", "1", 1.0, 3.8, 0.3, 0.3);
+    smd(b, a, "J2", "1", 9.0, 3.8, 0.3, 0.3);
+    smd(b, c, "J3", "1", 2.0, 4.2, 0.3, 0.3);
+    smd(b, c, "J4", "1", 8.0, 4.2, 0.3, 0.3);
+    RoutingGrid rg = GridBuilder{b}.build();
+    PathFinder pf{b, rg};
+    const RouteResult res = pf.run();
+    CHECK(res.success());
+    for (const NetRoute& r : res.routes) check_route(b, rg, r);
+    CHECK(pf.occupancy().radii().track_track == mm(0.45));
+    CHECK(node_clearance_violations(rg, pf.occupancy(), res) == 0);
+
+    // Και τα δύο περνούν από τη στήλη x = 5 (μέσα στον διάδρομο).
+    for (const NetRoute& r : res.routes) {
+        bool through = false;
+        for (const CellIndex x : r.cells) through |= rg.grid.pos(x).x == 50;
+        CHECK(through);
+    }
+}
+
+// Optimizer: staircase → διαγώνιος, περιττό ζεύγος vias, 90° γωνία με εμπόδιο.
+static void test_optimizer() {
+    Board b = make_board();
+    const NetId n = b.add_net("N");
+    RoutingGrid rg = GridBuilder{b}.build();
+    const auto C = [&](int x, int y, int z) { return rg.grid.index({x, y, LayerId::from_index(std::size_t(z))}); };
+
+    // (α) staircase →↑→↑… από (20,20) έως (30,30) με μια άσκοπη βουτιά στο B.Cu.
+    NetRoute r;
+    r.net = n;
+    r.routed = true;
+    std::vector<CellIndex> seg{C(20, 20, 0)};
+    for (int k = 0; k < 10; ++k) {
+        const GridPos p = rg.grid.pos(seg.back());
+        seg.push_back(C(p.x + 1, p.y, 0));
+        if (k == 4) { seg.push_back(C(p.x + 1, p.y, 1)); seg.push_back(C(p.x + 1, p.y + 1, 1));
+                      seg.push_back(C(p.x + 1, p.y + 1, 0)); continue; }
+        seg.push_back(C(p.x + 1, p.y + 1, 0));
+    }
+    CHECK(rg.grid.pos(seg.back()) == (GridPos{30, 30, LayerId{0}}));
+    r.segments.push_back(seg);
+    finalize_route(rg.grid, r);
+    CHECK(r.vias == 2);
+
+    RouteResult res;
+    res.routes.push_back(r);
+    Occupancy occ{b, rg.grid, rg.xf.step()};
+    occ.add(res.routes[0], +1);
+    const OptimizerStats st = optimize_routes(rg, occ, res);
+    const auto& out = res.routes[0].segments[0];
+    CHECK(out.front() == C(20, 20, 0) && out.back() == C(30, 30, 0));
+    CHECK(out.size() == 11);              // 10 διαγώνια βήματα
+    CHECK(res.routes[0].vias == 0 && st.vias_before == 2 && st.vias_after == 0);
+    CHECK(st.cost_after < st.cost_before);
+
+    // (β) 90° γωνία (20,40) → (30,40) → (30,45) με εμπόδιο στην εσωτερική πλευρά:
+    //     δεν χωρά μεγάλο shortcut, αλλά η γωνία γίνεται 45°.
+    for (int x = 20; x <= 28; ++x)
+        for (int y = 41; y <= 45; ++y) rg.grid.at(C(x, y, 0)).set(CellFlag::Obstacle);
+    NetRoute L;
+    L.net = n;
+    L.routed = true;
+    std::vector<CellIndex> ls;
+    for (int x = 20; x <= 30; ++x) ls.push_back(C(x, 40, 0));
+    for (int y = 41; y <= 45; ++y) ls.push_back(C(30, y, 0));
+    L.segments.push_back(ls);
+    finalize_route(rg.grid, L);
+    RouteResult res2;
+    res2.routes.push_back(L);
+    Occupancy occ2{b, rg.grid, rg.xf.step()};
+    occ2.add(res2.routes[0], +1);
+    const OptimizerStats st2 = optimize_routes(rg, occ2, res2);
+    const auto& o2 = res2.routes[0].segments[0];
+    CHECK(o2.front() == C(20, 40, 0) && o2.back() == C(30, 45, 0));
+    CHECK(st2.cost_after < st2.cost_before);
+    bool right_angle = false;
+    for (std::size_t k = 1; k + 1 < o2.size(); ++k) {
+        const GridPos p = rg.grid.pos(o2[k - 1]), q = rg.grid.pos(o2[k]), t = rg.grid.pos(o2[k + 1]);
+        const int d1x = q.x - p.x, d1y = q.y - p.y, d2x = t.x - q.x, d2y = t.y - q.y;
+        if (d1x * d2x + d1y * d2y == 0) right_angle = true;
+        CHECK(rg.grid.at(o2[k]).passable_for(n));
+        CHECK(legal_step(rg.grid, o2[k - 1], o2[k]));
+    }
+    CHECK(!right_angle);
 }
 
 // 4. A*: corner cutting, μη προσβάσιμο target, σταθερή χωρητικότητα heap.
@@ -173,6 +310,8 @@ int main() {
     test_two_pin();
     test_three_pin();
     test_crossing_via();
+    test_parallel_clearance();
+    test_optimizer();
     test_astar_basics();
     if (failures == 0) std::printf("router_test: all tests passed\n");
     return failures == 0 ? 0 : 1;

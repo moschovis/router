@@ -11,37 +11,11 @@ using grid::GridCell;
 using grid::GridPos;
 
 PathFinder::PathFinder(const Board& board, grid::RoutingGrid& rg, PathFinderOptions opt)
-    : board_{board}, rg_{rg}, opt_{opt}, astar_{rg.grid, opt.costs}, usage_(rg.grid.size(), 0) {
-    astar_.set_occupancy(usage_);
-}
-
-// ---------------------------------------------------------------------------
-// Κατάληψη κελιών και present cost
-// ---------------------------------------------------------------------------
-
-void PathFinder::add_usage(const NetRoute& r, int delta) noexcept {
-    for (const CellIndex c : r.cells) {
-        std::uint16_t& u = usage_[c.index()];
-        u = static_cast<std::uint16_t>(static_cast<int>(u) + delta);
-        rg_.grid.at(c).present_cost = present_factor_ * static_cast<float>(u);
-    }
-}
-
-void PathFinder::refresh_present() noexcept {
-    auto cells = rg_.grid.cells();
-    for (std::size_t i = 0; i < cells.size(); ++i)
-        cells[i].present_cost = present_factor_ * static_cast<float>(usage_[i]);
-}
-
-std::size_t PathFinder::count_overused() const noexcept {
-    return static_cast<std::size_t>(
-        std::count_if(usage_.begin(), usage_.end(), [](std::uint16_t u) { return u > 1; }));
-}
-
-bool PathFinder::touches_overuse(const NetRoute& r) const noexcept {
-    return std::any_of(r.cells.begin(), r.cells.end(),
-                       [&](CellIndex c) { return usage_[c.index()] > 1; });
-}
+    : board_{board},
+      rg_{rg},
+      opt_{opt},
+      astar_{rg.grid, opt.costs},
+      occ_{board, rg.grid, rg.xf.step()} {}
 
 // ---------------------------------------------------------------------------
 // Δρομολόγηση ενός net: δέντρο που μεγαλώνει με multi-source A*
@@ -51,8 +25,6 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
     out.net = task.net;
     out.routed = false;
     out.segments.clear();
-    out.cells.clear();
-    out.vias = 0;
 
     const std::size_t n = task.pins.size();
     pin_done_.assign(n, 0);
@@ -65,7 +37,10 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
             if (!pin_done_[i]) targets_.insert(targets_.end(), task.pins[i].begin(), task.pins[i].end());
 
         const CellIndex hit = astar_.search(task.net, sources_, targets_, path_);
-        if (!hit) return false;
+        if (!hit) {
+            finalize_route(rg_.grid, out);
+            return false;
+        }
 
         // Ποιο pin συνδέθηκε; Όλα τα κελιά του (π.χ. και τα δύο layers ενός TH
         // pad) γίνονται μέρος του δέντρου.
@@ -77,16 +52,11 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
             sources_.insert(sources_.end(), pc.begin(), pc.end());
             break;
         }
-        // path_[0] ανήκει ήδη στο δέντρο.
-        sources_.insert(sources_.end(), path_.begin() + 1, path_.end());
-        for (std::size_t k = 1; k < path_.size(); ++k)
-            if (rg_.grid.pos(path_[k]).layer != rg_.grid.pos(path_[k - 1]).layer) ++out.vias;
+        sources_.insert(sources_.end(), path_.begin() + 1, path_.end());  // path_[0] ήδη στο δέντρο
         out.segments.push_back(path_);
     }
 
-    out.cells = sources_;
-    std::sort(out.cells.begin(), out.cells.end());
-    out.cells.erase(std::unique(out.cells.begin(), out.cells.end()), out.cells.end());
+    finalize_route(rg_.grid, out);
     out.routed = true;
     return true;
 }
@@ -126,36 +96,42 @@ RouteResult PathFinder::run() {
     RouteResult res;
     res.routes.resize(tasks.size());
     rg_.grid.reset_costs();
-    std::fill(usage_.begin(), usage_.end(), std::uint16_t{0});
-    present_factor_ = opt_.present_initial;
+    occ_.clear();
+    float present = opt_.present_initial;
+    occ_.set_present_factor(present);
+    astar_.set_congestion(occ_.via_halo(), present);
 
     // Iteration 1: όλα τα nets.
     for (std::size_t i = 0; i < tasks.size(); ++i)
-        if (route_net(tasks[i], res.routes[i])) add_usage(res.routes[i], +1);
+        if (route_net(tasks[i], res.routes[i])) occ_.add(res.routes[i], +1);
     res.iterations = 1;
 
     for (;;) {
-        res.conflicts = count_overused();
+        res.conflicts = 0;
+        conflict_cells_.clear();
+        for (const NetRoute& r : res.routes)
+            if (r.routed) occ_.conflict_cells(r, conflict_cells_);
+        res.conflicts = conflict_cells_.size();
         if (res.conflicts == 0 || res.iterations >= opt_.max_iterations) break;
 
-        // History: μόνιμη ποινή στα κελιά που παραμένουν συμφορημένα.
-        auto cells = rg_.grid.cells();
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            if (usage_[i] <= 1) continue;
-            const unsigned h = cells[i].history_cost + unsigned{opt_.history_increment};
-            cells[i].history_cost = static_cast<std::uint16_t>(
+        // History: μόνιμη ποινή στους κόμβους που παραμένουν σε conflict.
+        for (const CellIndex c : conflict_cells_) {
+            GridCell& cell = rg_.grid.at(c);
+            const unsigned h = cell.history_cost + unsigned{opt_.history_increment};
+            cell.history_cost = static_cast<std::uint16_t>(
                 std::min<unsigned>(h, std::numeric_limits<std::uint16_t>::max()));
         }
-        present_factor_ *= opt_.present_growth;
-        refresh_present();
+        present *= opt_.present_growth;
+        occ_.set_present_factor(present);
+        astar_.set_congestion(occ_.via_halo(), present);
         ++res.iterations;
 
-        // Rip-up & reroute μόνο των nets που εμπλέκονται σε conflict.
+        // Rip-up & reroute μόνο των nets με conflict (και όσων δεν βρήκαν διαδρομή).
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             NetRoute& r = res.routes[i];
-            if (r.routed && !touches_overuse(r)) continue;
-            if (r.routed) add_usage(r, -1);
-            if (route_net(tasks[i], r)) add_usage(r, +1);
+            if (r.routed && occ_.conflicts(r) == 0) continue;
+            if (r.routed) occ_.add(r, -1);
+            if (route_net(tasks[i], r)) occ_.add(r, +1);
         }
     }
 

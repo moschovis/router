@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
 //
-// autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
+// autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--no-optimize]
 //
 // Exit codes:
 //   0  όλα τα nets δρομολογήθηκαν χωρίς conflicts
@@ -24,9 +24,10 @@ namespace {
 
 void usage(const char* argv0) {
     std::fprintf(stderr,
-                 "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]\n"
+                 "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--no-optimize]\n"
                  "  --grid-res MM   grid step in mm (default: from DSN, else 0.1)\n"
-                 "  --max-iters N   PathFinder iterations (default: 50)\n",
+                 "  --max-iters N   PathFinder iterations (default: 50)\n"
+                 "  --no-optimize   skip post-route smoothing / via removal\n",
                  argv0);
 }
 
@@ -72,6 +73,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             opt.max_iterations = *n;
+        } else if (a == "--no-optimize") {
+            opt.optimize = false;
         } else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
             usage(argv[0]);
@@ -113,13 +116,18 @@ int main(int argc, char** argv) {
 
     const auto& t = res.times;
     std::printf("grid        %u x %u x %u\n", res.grid_w, res.grid_h, res.grid_layers);
-    std::printf("timing      parse %.1f ms | grid %.1f ms | route %.1f ms | export %.1f ms | total %.1f ms\n",
-                t.parse_ms, t.grid_ms, t.route_ms, t.export_ms, t.total_ms());
+    std::printf("timing      parse %.1f ms | grid %.1f ms | route %.1f ms | optimize %.1f ms | export %.1f ms"
+                " | total %.1f ms\n",
+                t.parse_ms, t.grid_ms, t.route_ms, t.optimize_ms, t.export_ms, t.total_ms());
     std::printf("routed      %zu / %zu nets in %d iteration(s), %zu conflict cell(s)\n",
                 res.nets_routed, res.nets_total, res.iterations, res.conflicts);
     std::printf("wires       %zu path(s), %zu segment(s), %.3f mm total length\n",
                 res.ses.wires, res.ses.segments, res.ses.length_nm / 1e6);
     std::printf("vias        %zu\n", res.ses.vias);
+    const auto& o = res.optimizer;
+    if (o.nets > 0)
+        std::printf("optimizer   %zu shortcut(s), %zu corner(s) mitered, vias %zu -> %zu, cost %.1f -> %.1f\n",
+                    o.shortcuts, o.corners_mitered, o.vias_before, o.vias_after, o.cost_before, o.cost_after);
     for (const std::string& n : res.unroutable) std::printf("unroutable  %s\n", n.c_str());
     std::printf("output      %s\n", output.c_str());
 

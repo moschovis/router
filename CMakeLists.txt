@@ -22,10 +22,13 @@ if(PCB_SANITIZE)
   target_link_options(pcb_core PUBLIC -fsanitize=address,undefined)
 endif()
 
-# Router core: A* + PathFinder (negotiated congestion).
+# Router core: A* + PathFinder (negotiated congestion) + clearance + optimizer.
 add_library(router_core
+  src/router/route.cpp
+  src/router/occupancy.cpp
   src/router/astar.cpp
   src/router/pathfinder.cpp
+  src/router/optimizer.cpp
 )
 target_link_libraries(router_core PUBLIC pcb_core)
 target_compile_options(router_core PRIVATE ${PCB_WARNINGS})
@@ -66,3 +69,14 @@ add_executable(e2e_test tests/e2e_test.cpp)
 target_link_libraries(e2e_test PRIVATE pipeline_core)
 target_compile_options(e2e_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME e2e_test COMMAND e2e_test)
+
+# Real-world benchmark: τρέχει το CLI στο boards/sample.dsn και κάνει DRC στο SES.
+add_executable(benchmark_test tests/benchmark_test.cpp)
+target_link_libraries(benchmark_test PRIVATE pipeline_core)
+target_compile_options(benchmark_test PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(benchmark_test PRIVATE
+  AUTOROUTER_EXE="$<TARGET_FILE:autorouter>"
+  SAMPLE_DSN="${CMAKE_CURRENT_SOURCE_DIR}/boards/sample.dsn"
+)
+add_dependencies(benchmark_test autorouter)
+add_test(NAME benchmark_test COMMAND benchmark_test)

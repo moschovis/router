@@ -2,6 +2,7 @@
 #include "app/pipeline.hpp"
 #include "dsn/dsn_lexer.hpp"
 #include "export/ses_exporter.hpp"
+#include "sexpr.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -55,52 +56,7 @@ constexpr std::string_view kDsn = R"DSN(
 )
 )DSN";
 
-// -- Μικρός S-expression reader πάνω στον Lexer του project --------------------
-
-struct Node {
-    bool              list = false;
-    std::string       atom;  ///< για λέξεις
-    std::vector<Node> kids;  ///< για λίστες
-
-    [[nodiscard]] std::string head() const { return list && !kids.empty() ? kids[0].atom : ""; }
-    [[nodiscard]] const Node* child(std::string_view h) const {
-        for (const Node& k : kids) if (k.head() == h) return &k;
-        return nullptr;
-    }
-    [[nodiscard]] std::vector<const Node*> children(std::string_view h) const {
-        std::vector<const Node*> v;
-        for (const Node& k : kids) if (k.head() == h) v.push_back(&k);
-        return v;
-    }
-};
-
-static Node read_list(dsn::Lexer& lx) {  // το '(' έχει ήδη καταναλωθεί
-    Node n{true, {}, {}};
-    for (;;) {
-        const dsn::Token t = lx.next();
-        if (t.kind == dsn::TokenKind::RParen) return n;
-        if (t.kind == dsn::TokenKind::End) throw std::runtime_error("unbalanced: missing ')'");
-        if (t.kind == dsn::TokenKind::LParen) n.kids.push_back(read_list(lx));
-        else n.kids.push_back(Node{false, std::string{t.text}, {}});
-    }
-}
-
-/// Ένα top-level list και τίποτα άλλο μετά. Ρίχνει αν η σύνταξη δεν είναι σωστή.
-static Node parse_sexpr(std::string_view text) {
-    dsn::Lexer lx{text};
-    if (lx.next().kind != dsn::TokenKind::LParen) throw std::runtime_error("expected '('");
-    Node root = read_list(lx);
-    if (lx.next().kind != dsn::TokenKind::End) throw std::runtime_error("trailing data");
-    return root;
-}
-
-static bool is_int(const std::string& s, long long& v) {
-    try {
-        std::size_t used = 0;
-        v = std::stoll(s, &used);
-        return used == s.size();
-    } catch (...) { return false; }
-}
+using test_sexpr::Node;
 
 // -- Tests ------------------------------------------------------------------
 
@@ -150,7 +106,7 @@ static void test_end_to_end() {
     CHECK(!ses.empty());
 
     Node root;
-    try { root = parse_sexpr(ses); } catch (const std::exception& e) {
+    try { root = test_sexpr::parse(ses); } catch (const std::exception& e) {
         std::printf("FAIL: SES is not a valid S-expression: %s\n", e.what());
         ++failures;
         return;
@@ -196,7 +152,7 @@ static void test_end_to_end() {
             std::vector<std::pair<long long, long long>> pts;
             for (std::size_t i = 3; i + 1 < k.size(); i += 2) {
                 long long x = 0, y = 0;
-                CHECK(is_int(k[i].atom, x) && is_int(k[i + 1].atom, y));
+                CHECK(test_sexpr::to_int(k[i].atom, x) && test_sexpr::to_int(k[i + 1].atom, y));
                 CHECK(in_board(x, y));
                 pts.emplace_back(x, y);
             }
@@ -212,7 +168,7 @@ static void test_end_to_end() {
             ++vias;
             CHECK(v->kids.size() == 4 && v->kids[1].atom == "Via[0-1]_600:300_um");
             long long x = 0, y = 0;
-            CHECK(v->kids.size() == 4 && is_int(v->kids[2].atom, x) && is_int(v->kids[3].atom, y) && in_board(x, y));
+            CHECK(v->kids.size() == 4 && test_sexpr::to_int(v->kids[2].atom, x) && test_sexpr::to_int(v->kids[3].atom, y) && in_board(x, y));
         }
     }
     CHECK((nets == std::set<std::string>{"N1", "Net-(R1-Pad2)"}));

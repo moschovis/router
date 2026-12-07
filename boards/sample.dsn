@@ -1,0 +1,147 @@
+(pcb "sample.dsn"
+  (parser
+    (string_quote ")
+    (space_in_quoted_tokens on)
+    (host_cad "KiCad's Pcbnew")
+    (host_version "8.0")
+  )
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property (index 0))
+    )
+    (layer B.Cu
+      (type signal)
+      (property (index 1))
+    )
+    (boundary
+      (path pcb 0  0 0  45000 0  45000 -35000  0 -35000  0 0)
+    )
+    (via "Via[0-1]_600:300_um")
+    (rule
+      (width 250)
+      (clearance 200)
+      (clearance 200 (type default_smd))
+      (clearance 50 (type smd_smd))
+    )
+  )
+  (placement
+    (component "Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Vertical"
+      (place J1 6000 -8000 front 0 (PN Conn_02x05))
+    )
+    (component "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+      (place U1 26000 -9000 front 0 (PN MCU))
+    )
+    (component "Package_DIP:DIP-8_W7.62mm"
+      (place U2 24000 -20000 front 0 (PN NE555))
+    )
+    (component "Capacitor_SMD:C_0805_2012Metric"
+      (place C1 36000 -6000 front 0 (PN 100n))
+    )
+    (component "Resistor_SMD:R_0805_2012Metric"
+      (place R1 14000 -26000 front 0 (PN 10k))
+      (place R2 38000 -26000 back 0 (PN 1k))
+    )
+  )
+  (library
+    (image "Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Vertical"
+      (outline (path signal 120  -1330 1330  3870 1330  3870 -11490  -1330 -11490  -1330 1330))
+      (pin Rect[A]Pad_1700x1700_um 1 0 0)
+      (pin Oval[A]Pad_1700x1700_um 2 2540 0)
+      (pin Oval[A]Pad_1700x1700_um 3 0 -2540)
+      (pin Oval[A]Pad_1700x1700_um 4 2540 -2540)
+      (pin Oval[A]Pad_1700x1700_um 5 0 -5080)
+      (pin Oval[A]Pad_1700x1700_um 6 2540 -5080)
+      (pin Oval[A]Pad_1700x1700_um 7 0 -7620)
+      (pin Oval[A]Pad_1700x1700_um 8 2540 -7620)
+      (pin Oval[A]Pad_1700x1700_um 9 0 -10160)
+      (pin Oval[A]Pad_1700x1700_um 10 2540 -10160)
+    )
+    (image "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
+      (outline (path signal 120  -1950 2450  1950 2450  1950 -2450  -1950 -2450  -1950 2450))
+      (pin Rect[T]Pad_1550x600_um 1 -2700 1905)
+      (pin Rect[T]Pad_1550x600_um 2 -2700 635)
+      (pin Rect[T]Pad_1550x600_um 3 -2700 -635)
+      (pin Rect[T]Pad_1550x600_um 4 -2700 -1905)
+      (pin Rect[T]Pad_1550x600_um 5 2700 -1905)
+      (pin Rect[T]Pad_1550x600_um 6 2700 -635)
+      (pin Rect[T]Pad_1550x600_um 7 2700 635)
+      (pin Rect[T]Pad_1550x600_um 8 2700 1905)
+    )
+    (image "Package_DIP:DIP-8_W7.62mm"
+      (outline (path signal 120  1060 1330  6560 1330  6560 -8950  1060 -8950  1060 1330))
+      (pin Rect[A]Pad_1600x1600_um 1 0 0)
+      (pin Round[A]Pad_1600_um 2 0 -2540)
+      (pin Round[A]Pad_1600_um 3 0 -5080)
+      (pin Round[A]Pad_1600_um 4 0 -7620)
+      (pin Round[A]Pad_1600_um 5 7620 -7620)
+      (pin Round[A]Pad_1600_um 6 7620 -5080)
+      (pin Round[A]Pad_1600_um 7 7620 -2540)
+      (pin Round[A]Pad_1600_um 8 7620 0)
+    )
+    (image "Capacitor_SMD:C_0805_2012Metric"
+      (pin Rect[T]Pad_1000x1250_um 1 -950 0)
+      (pin Rect[T]Pad_1000x1250_um 2 950 0)
+    )
+    (image "Resistor_SMD:R_0805_2012Metric"
+      (pin Rect[T]Pad_1000x1250_um 1 -950 0)
+      (pin Rect[T]Pad_1000x1250_um 2 950 0)
+    )
+    (padstack Rect[A]Pad_1700x1700_um
+      (shape (rect F.Cu -850 -850 850 850))
+      (shape (rect B.Cu -850 -850 850 850))
+      (attach off)
+    )
+    (padstack Oval[A]Pad_1700x1700_um
+      (shape (circle F.Cu 1700))
+      (shape (circle B.Cu 1700))
+      (attach off)
+    )
+    (padstack Rect[A]Pad_1600x1600_um
+      (shape (rect F.Cu -800 -800 800 800))
+      (shape (rect B.Cu -800 -800 800 800))
+      (attach off)
+    )
+    (padstack Round[A]Pad_1600_um
+      (shape (circle F.Cu 1600))
+      (shape (circle B.Cu 1600))
+      (attach off)
+    )
+    (padstack Rect[T]Pad_1550x600_um
+      (shape (rect F.Cu -775 -300 775 300))
+      (attach off)
+    )
+    (padstack Rect[T]Pad_1000x1250_um
+      (shape (rect F.Cu -500 -625 500 625))
+      (attach off)
+    )
+    (padstack "Via[0-1]_600:300_um"
+      (shape (circle F.Cu 600))
+      (shape (circle B.Cu 600))
+      (attach off)
+    )
+  )
+  (network
+    (net VCC (pins J1-1 U1-8 U2-8 C1-1))
+    (net GND (pins J1-2 U1-4 U2-4 C1-2 R2-2))
+    (net SDA (pins J1-3 U1-5))
+    (net SCL (pins J1-4 U1-6))
+    (net RST (pins J1-5 R1-1 U2-1))
+    (net "Net-(R1-Pad2)" (pins R1-2 U1-1))
+    (net IO1 (pins J1-6 U2-2))
+    (net IO2 (pins J1-7 U2-3))
+    (net IO3 (pins J1-8 U1-2))
+    (net IO4 (pins J1-9 U2-7))
+    (net IO5 (pins J1-10 U1-3))
+    (net LINK (pins U1-7 U2-6))
+    (net "Net-(R2-Pad1)" (pins U2-5 R2-1))
+    (class kicad_default "" VCC GND SDA SCL RST "Net-(R1-Pad2)" IO1 IO2 IO3 IO4 IO5 LINK "Net-(R2-Pad1)"
+      (circuit (use_via "Via[0-1]_600:300_um"))
+      (rule (width 250) (clearance 200))
+    )
+  )
+  (wiring
+  )
+)

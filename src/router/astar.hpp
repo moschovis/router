@@ -6,15 +6,17 @@
 //   ορθογώνιες (±x, ±y) στο ίδιο layer       κόστος ortho  (1)
 //   διαγώνιες στο ίδιο layer                 κόστος diag   (√2)
 //     χωρίς corner cutting: και οι δύο ορθογώνιοι γείτονες πρέπει να είναι
-//     περάσιμοι για το net, και η διαγώνιος δεν επιτρέπεται να "κόψει" track
-//     άλλου net (και οι δύο γωνίες ήδη κατειλημμένες από routed nets).
+//     περάσιμοι για το net.
 //   via (±z) στο ίδιο (x, y)                 κόστος via    (10)
 //     επιτρέπεται μόνο αν κανένα από τα δύο κελιά δεν είναι ViaForbidden, εκτός
 //     αν είναι κελιά through-hole pin του ίδιου net (η οπή είναι ήδη via).
 //
 // Κόστος εισόδου σε κελί n (PathFinder, McMurchie & Ebeling 1995):
 //     (base_move + history_factor · history(n)) · (1 + present(n))
-// Το present(n) το διατηρεί ο PathFinder στο GridCell::present_cost.
+// Το present(n) το διατηρεί η Occupancy στο GridCell::present_cost (clearance
+// halo για κόμβους track). Ένα via πληρώνει επιπλέον
+//     · (1 + present_factor · (via_halo(from) + via_halo(to)))
+// ώστε να αποφεύγει τα κελιά όπου via θα παραβίαζε clearance άλλου net.
 //
 // ─── Heuristic ───────────────────────────────────────────────────────────────
 // Octile απόσταση (x/y) μέχρι το bounding box των targets. Είναι admissible και
@@ -57,9 +59,12 @@ class AStar {
 public:
     explicit AStar(const Grid3D& grid, SearchCosts costs = {});
 
-    /// Χρήση κελιών από ήδη δρομολογημένα nets (εκτός του τρέχοντος). Χρειάζεται
-    /// για τον έλεγχο διασταύρωσης διαγωνίων. Κενό span = κανένα routed net.
-    void set_occupancy(std::span<const std::uint16_t> usage) noexcept { usage_ = usage; }
+    /// Clearance halo για vias (Occupancy::via_halo) και present factor. Κενό
+    /// span = καμία ποινή για vias.
+    void set_congestion(std::span<const std::uint16_t> via_halo, float present_factor) noexcept {
+        via_halo_ = via_halo;
+        present_factor_ = present_factor;
+    }
 
     [[nodiscard]] const SearchCosts& costs() const noexcept { return costs_; }
     void set_costs(const SearchCosts& c) noexcept { costs_ = c; }
@@ -94,10 +99,11 @@ private:
     [[nodiscard]] bool  is_target(CellIndex c) const noexcept {
         return target_mark_[c.index()] == target_token_;
     }
-    [[nodiscard]] bool occupied(CellIndex c) const noexcept {
-        return !usage_.empty() && usage_[c.index()] > 0;
+    [[nodiscard]] float via_penalty(CellIndex a, CellIndex b) const noexcept {
+        if (via_halo_.empty()) return 1.0f;
+        return 1.0f + present_factor_ * static_cast<float>(via_halo_[a.index()] + via_halo_[b.index()]);
     }
-    void relax(CellIndex from, float g_from, CellIndex to, float base) noexcept;
+    void relax(CellIndex from, float g_from, CellIndex to, float base, float mult = 1.0f) noexcept;
 
     const Grid3D&                  grid_;
     SearchCosts                    costs_;
@@ -105,7 +111,8 @@ private:
     std::vector<HeapNode>          heap_;
     std::vector<std::uint32_t>     target_mark_;
     std::uint32_t                  target_token_ = 0;
-    std::span<const std::uint16_t> usage_{};
+    std::span<const std::uint16_t> via_halo_{};
+    float                          present_factor_ = 0.0f;
     std::size_t                    expanded_ = 0;
 
     // Bounding box των targets της τρέχουσας αναζήτησης (heuristic).
