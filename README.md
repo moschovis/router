@@ -139,12 +139,14 @@ ctest --test-dir build --output-on-failure
 
 ```
 autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
-                 [--edge-clearance MM] [--no-optimize]
+                 [--edge-clearance MM] [--wrong-way-penalty X] [--no-optimize]
 
-  --grid-res MM        grid step in mm (default: from the DSN, else 0.1)
-  --max-iters N        PathFinder iterations (default: 50)
-  --edge-clearance MM  copper to board outline in mm (default: 0.5)
-  --no-optimize        skip post-route smoothing / via removal
+  --grid-res MM          grid step in mm (default: from the DSN, else 0.1)
+  --max-iters N          PathFinder iterations (default: 50)
+  --edge-clearance MM    copper to board outline in mm (default: 0.5)
+  --wrong-way-penalty X  layer direction bias: moves against a layer's preferred direction
+                         (F.Cu horizontal, B.Cu vertical) cost X times more; 1 = off (default: 1.5)
+  --no-optimize          skip post-route smoothing / via removal
 ```
 
 Exit codes: `0` everything routed cleanly, `2` SES written but some nets are unrouted or still

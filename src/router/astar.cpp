@@ -71,18 +71,18 @@ AStar::HeapNode AStar::heap_pop() noexcept {
 // το search(), ώστε ο compiler να τα κάνει inline στο inner loop.
 float AStar::step_cost(CellIndex to, float base) const noexcept {
     const GridCell& c = grid_.at(to);
-    return (base + costs_.history_factor * static_cast<float>(c.history_cost)) *
-           (1.0f + c.present_cost);
+    const float present = track_halo_.empty()
+                              ? c.present_cost
+                              : present_factor_ * static_cast<float>(track_halo_[to.index()]);
+    return (base + costs_.history_factor * static_cast<float>(c.history_cost)) * (1.0f + present);
 }
 
 float AStar::heuristic(std::int32_t x, std::int32_t y) const noexcept {
     const std::int32_t dx = x < tx0_ ? tx0_ - x : (x > tx1_ ? x - tx1_ : 0);
     const std::int32_t dy = y < ty0_ ? ty0_ - y : (y > ty1_ ? y - ty1_ : 0);
-    if (!costs_.allow_diagonal) return costs_.ortho * static_cast<float>(dx + dy);
+    if (!costs_.allow_diagonal) return h_ortho_ * static_cast<float>(dx + dy);
     const std::int32_t lo = std::min(dx, dy), hi = std::max(dx, dy);
-    // Αν diag > 2·ortho οι διαγώνιες δεν συμφέρουν ποτέ· το min κρατά admissibility.
-    const float d = std::min(costs_.diag, 2.0f * costs_.ortho);
-    return costs_.ortho * static_cast<float>(hi - lo) + d * static_cast<float>(lo);
+    return h_ortho_ * static_cast<float>(hi - lo) + h_diag_ * static_cast<float>(lo);
 }
 
 inline void AStar::relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y,
@@ -110,6 +110,12 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         std::fill(target_mark_.begin(), target_mark_.end(), 0u);
         target_token_ = 1;
     }
+
+    // Heuristic: τα φθηνότερα κόστη κίνησης σε οποιοδήποτε layer, ώστε να μένει
+    // admissible και με direction bias (και αν wrong_way < 1).
+    const float f = costs_.wrong_way;
+    h_ortho_ = costs_.ortho * std::min(1.0f, f);
+    h_diag_ = std::min(costs_.diag * std::min(1.0f, 0.5f * (1.0f + f)), 2.0f * h_ortho_);
 
     tx0_ = ty0_ = std::numeric_limits<std::int32_t>::max();
     tx1_ = ty1_ = std::numeric_limits<std::int32_t>::min();
@@ -140,16 +146,17 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
 
         const GridPos p = grid_.pos(cur.cell);
         const std::uint32_t ci = cur.cell.value();
+        const std::size_t z = p.layer.index();
+        const SearchCosts::Moves mv = costs_.moves(z);  // direction bias του layer
 
         // Ορθογώνιες κινήσεις. Οι περάσιμοι γείτονες κρατιούνται για τον
         // έλεγχο corner cutting των διαγωνίων.
         bool open_xm = false, open_xp = false, open_ym = false, open_yp = false;
         const CellIndex xm{ci - 1}, xp{ci + 1}, ym{ci - sy}, yp{ci + sy};
-        const float o = costs_.ortho;
-        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, o); }
-        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, o); }
-        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, o); }
-        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, o); }
+        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, mv.h); }
+        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, mv.h); }
+        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, mv.v); }
+        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, mv.v); }
 
         // Διαγώνιες: μόνο αν και οι δύο ορθογώνιοι γείτονες είναι ανοιχτοί (no
         // corner cutting). Η απόσταση από tracks άλλων nets ελέγχεται από το halo.
@@ -157,7 +164,7 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
             const auto diag = [&](bool oa, bool ob, CellIndex to, std::int32_t x, std::int32_t y) {
                 if (!oa || !ob) return;
                 if (!grid_.at(to).passable_for(net)) return;
-                relax(cur.cell, cur.g, to, x, y, costs_.diag);
+                relax(cur.cell, cur.g, to, x, y, mv.d);
             };
             diag(open_xm, open_ym, CellIndex{ci - 1 - sy}, p.x - 1, p.y - 1);
             diag(open_xp, open_ym, CellIndex{ci + 1 - sy}, p.x + 1, p.y - 1);
@@ -165,9 +172,8 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
             diag(open_xp, open_yp, CellIndex{ci + 1 + sy}, p.x + 1, p.y + 1);
         }
 
-        // Vias: z ± 1 στο ίδιο (x, y).
-        const std::size_t z = p.layer.index();
-        const GridCell&   here = grid_.at(cur.cell);
+        // Vias: z ± 1 στο ίδιο (x, y). Το κόστος via δεν εξαρτάται από το bias.
+        const GridCell& here = grid_.at(cur.cell);
         const auto via = [&](CellIndex to) {
             const GridCell& there = grid_.at(to);
             if (!there.passable_for(net)) return;

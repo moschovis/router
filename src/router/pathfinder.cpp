@@ -15,7 +15,11 @@ PathFinder::PathFinder(const Board& board, grid::RoutingGrid& rg, PathFinderOpti
       rg_{rg},
       opt_{opt},
       astar_{rg.grid, opt.costs},
-      occ_{board, rg.grid, rg.xf.step()} {}
+      occ_{board, rg.grid, rg.xf.step()} {
+    // Direction bias: οι προτιμώμενες κατευθύνσεις έρχονται από τα layers του board.
+    opt_.costs.set_preferred(board);
+    astar_.set_costs(opt_.costs);
+}
 
 // ---------------------------------------------------------------------------
 // Δρομολόγηση ενός net: δέντρο που μεγαλώνει με multi-source A*
@@ -99,7 +103,7 @@ RouteResult PathFinder::run() {
     occ_.clear();
     float present = opt_.present_initial;
     occ_.set_present_factor(present);
-    astar_.set_congestion(occ_.via_halo(), present);
+    astar_.set_congestion(occ_.track_halo(), occ_.via_halo(), present);
 
     // Iteration 1: όλα τα nets.
     for (std::size_t i = 0; i < tasks.size(); ++i)
@@ -122,8 +126,8 @@ RouteResult PathFinder::run() {
                 std::min<unsigned>(h, std::numeric_limits<std::uint16_t>::max()));
         }
         present *= opt_.present_growth;
-        occ_.set_present_factor(present);
-        astar_.set_congestion(occ_.via_halo(), present);
+        occ_.set_present_factor(present);  // O(1): κανένα πέρασμα σε όλο το grid
+        astar_.set_congestion(occ_.track_halo(), occ_.via_halo(), present);
         ++res.iterations;
 
         // Rip-up & reroute μόνο των nets με conflict (και όσων δεν βρήκαν διαδρομή).

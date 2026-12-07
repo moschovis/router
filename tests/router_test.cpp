@@ -414,12 +414,15 @@ static void test_concave_outline() {
 static void test_astar_zero_alloc() {
     Grid3D g{200, 150, 2};
     for (int y = 0; y < 140; ++y) g.at(g.index({100, y, LayerId{0}})).set(CellFlag::Obstacle);  // τοίχος στο F.Cu
-    std::vector<std::uint16_t> via_halo(g.size(), 0);
+    std::vector<std::uint16_t> via_halo(g.size(), 0), track_halo(g.size(), 0);
     for (std::uint32_t i = 0; i < g.size(); i += 7) via_halo[i] = 1;
-    for (std::uint32_t i = 0; i < g.size(); i += 5) g.at(CellIndex{i}).present_cost = 0.5f;
+    for (std::uint32_t i = 0; i < g.size(); i += 5) track_halo[i] = 1;
 
-    AStar astar{g};
-    astar.set_congestion(via_halo, 0.5f);
+    SearchCosts costs;
+    costs.preferred[0] = Direction::Horizontal;  // και με direction bias
+    costs.preferred[1] = Direction::Vertical;
+    AStar astar{g, costs};
+    astar.set_congestion(track_halo, via_halo, 0.5f);
     std::vector<CellIndex> path;
     const CellIndex src[] = {g.index({5, 5, LayerId{0}}), g.index({5, 100, LayerId{0}})};
     const CellIndex dst[] = {g.index({190, 20, LayerId{0}}), g.index({190, 130, LayerId{1}})};
@@ -432,6 +435,75 @@ static void test_astar_zero_alloc() {
     if (g_allocs != before) std::printf("  A* allocated %zu times in 50 searches\n", g_allocs - before);
 }
 
+// 8. Layer direction bias: F.Cu οριζόντιο, B.Cu κάθετο. Ένα μακρύ κάθετο net
+//    (28 mm) διασταυρώνεται με ένα οριζόντιο. Με bias το κάθετο net πρέπει να
+//    κάνει την κάθετη διαδρομή του στο B.Cu, παρά το κόστος των 2 vias.
+struct LayerSteps { std::size_t vertical[2] = {0, 0}, horizontal[2] = {0, 0}; };
+static LayerSteps count_steps(const RoutingGrid& rg, const NetRoute& r) {
+    LayerSteps s;
+    for (const auto& seg : r.segments)
+        for (std::size_t k = 1; k < seg.size(); ++k) {
+            const GridPos p = rg.grid.pos(seg[k - 1]), q = rg.grid.pos(seg[k]);
+            if (p.layer != q.layer) continue;
+            const std::size_t z = p.layer.index();
+            if (p.x == q.x) ++s.vertical[z];
+            else if (p.y == q.y) ++s.horizontal[z];
+        }
+    return s;
+}
+
+static double vertical_share_on_bcu(float wrong_way) {
+    Board b{Box::from_corners({0, 0}, {mm(10), mm(30)})};
+    b.add_layer("F.Cu", Direction::Horizontal);
+    b.add_layer("B.Cu", Direction::Vertical);
+    const NetId h = b.add_net("H"), v = b.add_net("V");
+    smd(b, h, "J1", "1", 0.8, 15.0);
+    smd(b, h, "J2", "1", 9.2, 15.0);
+    smd(b, v, "J3", "1", 5.0, 1.0);
+    smd(b, v, "J4", "1", 5.0, 29.0);
+    RoutingGrid rg = GridBuilder{b}.build();
+    PathFinderOptions o;
+    o.costs.wrong_way = wrong_way;
+    PathFinder pf{b, rg, o};
+    RouteResult res = pf.run();
+    CHECK(res.success());
+    CHECK(node_clearance_violations(rg, pf.occupancy(), res) == 0);
+    (void)optimize_routes(rg, pf.occupancy(), res, {.costs = pf.costs()});
+    CHECK(node_clearance_violations(rg, pf.occupancy(), res) == 0);
+    for (const NetRoute& r : res.routes) check_route(b, rg, r);
+
+    const LayerSteps sv = count_steps(rg, res.routes[1]);  // net V
+    const LayerSteps sh = count_steps(rg, res.routes[0]);  // net H
+    const double total_v = double(sv.vertical[0] + sv.vertical[1]);
+    CHECK(total_v > 0);
+    if (wrong_way > 1.0f) {
+        // Το οριζόντιο net μένει στο οριζόντιο layer.
+        CHECK(sh.horizontal[0] >= 4 * sh.horizontal[1]);
+    }
+    return total_v > 0 ? double(sv.vertical[1]) / total_v : 0.0;
+}
+
+static void test_direction_bias() {
+    // Κόστη: κάθετο βήμα στο F.Cu = 1.5, στο B.Cu = 1, διαγώνιο σε layer με
+    // προτίμηση √2 · 1.25, via αμετάβλητο (10).
+    SearchCosts c;
+    c.preferred[0] = Direction::Horizontal;
+    c.preferred[1] = Direction::Vertical;
+    const auto m0 = c.moves(0), m1 = c.moves(1), m2 = c.moves(2);
+    CHECK(m0.h == 1.0f && m0.v == 1.5f && m1.h == 1.5f && m1.v == 1.0f);
+    CHECK(std::fabs(m0.d - 1.41421356f * 1.25f) < 1e-5f && m0.d == m1.d);
+    CHECK(m2.h == 1.0f && m2.v == 1.0f && m2.d == c.diag);  // layer χωρίς προτίμηση
+    c.wrong_way = 1.0f;
+    CHECK(c.moves(0).v == 1.0f && c.moves(0).d == c.diag);  // 1 = κανένα bias
+
+    const double with_bias = vertical_share_on_bcu(1.5f);
+    const double without = vertical_share_on_bcu(1.0f);
+    std::printf("  direction bias: vertical travel of net V on B.Cu %.0f%% (bias 1.5) vs %.0f%% (bias off)\n",
+                100 * with_bias, 100 * without);
+    CHECK(with_bias >= 0.8);
+    CHECK(with_bias > without + 0.3);
+}
+
 int main() {
     test_two_pin();
     test_three_pin();
@@ -442,6 +514,7 @@ int main() {
     test_edge_hugging();
     test_concave_outline();
     test_astar_zero_alloc();
+    test_direction_bias();
     if (failures == 0) std::printf("router_test: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

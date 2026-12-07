@@ -38,17 +38,19 @@ namespace pcb::router {
 
 class Occupancy {
 public:
-    /// Το grid τροποποιείται: GridCell::present_cost = present_factor · halo_track.
-    /// `step` = βήμα του grid σε nm (RoutingGrid::xf.step()).
+    /// `step` = βήμα του grid σε nm (RoutingGrid::xf.step()). Το grid δεν
+    /// τροποποιείται: το A* υπολογίζει το present cost από το track_halo().
     Occupancy(const Board& board, grid::Grid3D& grid, Coord step);
 
-    /// Καθαρίζει όλους τους μετρητές (νέο run).
+    /// Καθαρίζει όλους τους μετρητές (μία φορά ανά routing run, όχι ανά net).
     void clear() noexcept;
 
     /// Προσθέτει (delta = +1) ή αφαιρεί (delta = -1) τα halos ενός route.
+    /// Κοστίζει O(κόμβοι · stencil), ανεξάρτητα από το μέγεθος του grid.
     void add(const NetRoute& r, int delta);
 
-    void  set_present_factor(float f) noexcept;
+    /// O(1): το present cost δεν αποθηκεύεται ανά κελί.
+    void set_present_factor(float f) noexcept { present_ = f; }
     [[nodiscard]] float present_factor() const noexcept { return present_; }
 
     /// Κόμβοι του route σε halo άλλου net. Προϋπόθεση: το route είναι committed.
@@ -60,6 +62,7 @@ public:
     [[nodiscard]] bool track_clear(CellIndex c) const noexcept { return halo_track_[c.index()] == 0; }
     [[nodiscard]] bool via_clear(CellIndex c) const noexcept { return halo_via_[c.index()] == 0; }
 
+    [[nodiscard]] std::span<const std::uint16_t> track_halo() const noexcept { return halo_track_; }
     [[nodiscard]] std::span<const std::uint16_t> via_halo() const noexcept { return halo_via_; }
     /// Πόσα nets έχουν άξονα σε αυτό το κελί.
     [[nodiscard]] std::uint16_t usage(CellIndex c) const noexcept { return usage_[c.index()]; }

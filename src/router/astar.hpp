@@ -11,17 +11,27 @@
 //     επιτρέπεται μόνο αν κανένα από τα δύο κελιά δεν είναι ViaForbidden, εκτός
 //     αν είναι κελιά through-hole pin του ίδιου net (η οπή είναι ήδη via).
 //
+// Direction bias (SearchCosts::wrong_way, preferred): σε layer με προτιμώμενη
+// κατεύθυνση (F.Cu οριζόντια, B.Cu κάθετη στα boards του DSN parser), η κίνηση
+// κόντρα σε αυτήν κοστίζει ×wrong_way (1.5) και η διαγώνια ×(1 + wrong_way)/2.
+//
 // Κόστος εισόδου σε κελί n (PathFinder, McMurchie & Ebeling 1995):
 //     (base_move + history_factor · history(n)) · (1 + present(n))
-// Το present(n) το διατηρεί η Occupancy στο GridCell::present_cost (clearance
-// halo για κόμβους track). Ένα via πληρώνει επιπλέον
+// με present(n) = present_factor · track_halo(n) (clearance halo της Occupancy),
+// υπολογισμένο κατά την επέκταση. Ένα via πληρώνει επιπλέον
 //     · (1 + present_factor · (via_halo(from) + via_halo(to)))
 // ώστε να αποφεύγει τα κελιά όπου via θα παραβίαζε clearance άλλου net.
 //
 // ─── Heuristic ───────────────────────────────────────────────────────────────
-// Octile απόσταση (x/y) μέχρι το bounding box των targets. Είναι admissible και
-// consistent, γιατί κάθε κίνηση κοστίζει τουλάχιστον το base κόστος της
-// (πολλαπλασιαστές ≥ 1) και αγνοεί τα vias (κόστος ≥ 0).
+// Octile απόσταση (x/y) μέχρι το bounding box των targets, με τα φθηνότερα
+// κόστη κίνησης σε οποιοδήποτε layer. Είναι admissible και consistent, γιατί
+// κάθε κίνηση κοστίζει τουλάχιστον αυτά (πολλαπλασιαστές ≥ 1) και αγνοεί τα
+// vias (κόστος ≥ 0).
+//
+// ─── Reset ανάμεσα σε αναζητήσεις / nets: O(1) ──────────────────────────────
+// Κανένα πέρασμα σε όλο το grid: visited/g/parent με epoch token
+// (SearchState::begin_search = ++token), targets με δικό τους token, heap με
+// clear() που κρατά τη χωρητικότητα, present cost υπολογισμένο από το halo.
 //
 // ─── Μνήμη ───────────────────────────────────────────────────────────────────
 // g/parent/visited ζουν στο grid::SearchState (O(1) reset με token). Τα targets
@@ -35,8 +45,10 @@
 #pragma once
 
 #include "grid/grid3d.hpp"
+#include "model/board.hpp"
 #include "model/types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -52,16 +64,43 @@ struct SearchCosts {
     float diag           = 1.41421356f;
     float via            = 10.0f;
     float history_factor = 1.0f;   ///< βάρος του GridCell::history_cost
+
+    /// Layer direction bias (2-layer Manhattan στυλ): σε layer με προτιμώμενη
+    /// κατεύθυνση, η ορθογώνια κίνηση κόντρα σε αυτήν κοστίζει ortho · wrong_way,
+    /// και η διαγώνια (μισή "σωστή", μισή "λάθος") diag · (1 + wrong_way) / 2.
+    /// wrong_way = 1 ή preferred = Any → καμία προτίμηση.
+    float wrong_way = 1.5f;
+    std::array<Direction, LayerMask::kMaxLayers> preferred{};  ///< ανά layer· προεπιλογή Any
     bool  allow_diagonal = true;
+
+    /// Κόστη κινήσεων στο layer z: οριζόντια, κάθετη, διαγώνια.
+    struct Moves { float h, v, d; };
+    [[nodiscard]] Moves moves(std::size_t z) const noexcept {
+        const Direction pref = z < preferred.size() ? preferred[z] : Direction::Any;
+        if (pref == Direction::Any) return {ortho, ortho, diag};
+        const float d = diag * 0.5f * (1.0f + wrong_way);
+        return pref == Direction::Horizontal ? Moves{ortho, ortho * wrong_way, d}
+                                             : Moves{ortho * wrong_way, ortho, d};
+    }
+    /// Παίρνει τις προτιμώμενες κατευθύνσεις από τα layers του board.
+    void set_preferred(const Board& b) noexcept {
+        preferred.fill(Direction::Any);
+        for (const Layer& l : b.layers())
+            if (l.id.index() < preferred.size()) preferred[l.id.index()] = l.preferred;
+    }
 };
 
 class AStar {
 public:
     explicit AStar(const Grid3D& grid, SearchCosts costs = {});
 
-    /// Clearance halo για vias (Occupancy::via_halo) και present factor. Κενό
-    /// span = καμία ποινή για vias.
-    void set_congestion(std::span<const std::uint16_t> via_halo, float present_factor) noexcept {
+    /// Congestion από την Occupancy: present cost κελιού = present_factor ·
+    /// track_halo[κελί], υπολογισμένο τη στιγμή της επέκτασης. Έτσι η αλλαγή
+    /// του present_factor ανάμεσα σε iterations είναι O(1), χωρίς πέρασμα σε
+    /// όλο το grid. Κενό track_halo → χρησιμοποιείται το GridCell::present_cost.
+    void set_congestion(std::span<const std::uint16_t> track_halo, std::span<const std::uint16_t> via_halo,
+                        float present_factor) noexcept {
+        track_halo_ = track_halo;
         via_halo_ = via_halo;
         present_factor_ = present_factor;
     }
@@ -114,12 +153,14 @@ private:
     std::vector<HeapNode>          heap_;
     std::vector<std::uint32_t>     target_mark_;
     std::uint32_t                  target_token_ = 0;
+    std::span<const std::uint16_t> track_halo_{};
     std::span<const std::uint16_t> via_halo_{};
     float                          present_factor_ = 0.0f;
     std::size_t                    expanded_ = 0;
 
-    // Bounding box των targets της τρέχουσας αναζήτησης (heuristic).
+    // Bounding box των targets της τρέχουσας αναζήτησης και κόστη του heuristic.
     std::int32_t tx0_ = 0, ty0_ = 0, tx1_ = 0, ty1_ = 0;
+    float        h_ortho_ = 1.0f, h_diag_ = 1.41421356f;
 };
 
 }  // namespace pcb::router

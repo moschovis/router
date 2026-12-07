@@ -43,6 +43,7 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     t0 = Clock::now();
     router::PathFinderOptions popt;
     popt.max_iterations = opt.max_iterations;
+    popt.costs.wrong_way = opt.wrong_way;
     router::PathFinder pf{board, rg, popt};
     router::RouteResult routed = pf.run();
     res.times.route_ms = ms_since(t0);
@@ -51,7 +52,7 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     t0 = Clock::now();
     if (opt.optimize) {
         router::OptimizerOptions oopt;
-        oopt.costs = popt.costs;
+        oopt.costs = pf.costs();  // με τις κατευθύνσεις των layers, όπως στο A*
         res.optimizer = router::optimize_routes(rg, pf.occupancy(), routed, oopt);
     }
     res.times.optimize_ms = ms_since(t0);

@@ -34,7 +34,7 @@ public:
 
     [[nodiscard]] double path_cost(const std::vector<CellIndex>& p) const {
         double c = 0;
-        for (std::size_t k = 1; k < p.size(); ++k) c += step_cost(dir(p[k - 1], p[k]));
+        for (std::size_t k = 1; k < p.size(); ++k) c += step_cost(p[k - 1], p[k]);
         return c;
     }
 
@@ -45,9 +45,13 @@ private:
         return {q.x - p.x, q.y - p.y,
                 static_cast<int>(q.layer.index()) - static_cast<int>(p.layer.index())};
     }
-    [[nodiscard]] double step_cost(Dir d) const {
+    /// Base κόστος του βήματος a → b, με το direction bias του layer (ίδιο με το A*).
+    [[nodiscard]] double step_cost(CellIndex a, CellIndex b) const {
+        const Dir d = dir(a, b);
         if (d.dz != 0) return opt_.costs.via;
-        return (d.dx != 0 && d.dy != 0) ? opt_.costs.diag : opt_.costs.ortho;
+        const SearchCosts::Moves mv = opt_.costs.moves(g_.pos(a).layer.index());
+        if (d.dx != 0 && d.dy != 0) return mv.d;
+        return d.dx != 0 ? mv.h : mv.v;
     }
     [[nodiscard]] bool is_anchor(CellIndex c) const {
         return std::binary_search(anchors_.begin(), anchors_.end(), c);
@@ -63,7 +67,7 @@ private:
         bends_.assign(n, 0);
         anch_.assign(n, 0);
         for (std::size_t k = 0; k < n; ++k) {
-            if (k > 0) cost_[k] = cost_[k - 1] + step_cost(dir(p[k - 1], p[k]));
+            if (k > 0) cost_[k] = cost_[k - 1] + step_cost(p[k - 1], p[k]);
             const int bend = (k > 0 && k + 1 < n && !(dir(p[k - 1], p[k]) == dir(p[k], p[k + 1]))) ? 1 : 0;
             bends_[k] = (k > 0 ? bends_[k - 1] : 0) + bend;
             anch_[k] = (k > 0 ? anch_[k - 1] : 0) + (is_anchor(p[k]) ? 1 : 0);
@@ -149,7 +153,10 @@ private:
                 if (pj.layer != pi.layer || between(anch_, i, j) > 0) continue;
                 const int ax = std::abs(pj.x - pi.x), ay = std::abs(pj.y - pi.y);
                 const int m = std::min(ax, ay), s = std::max(ax, ay) - m;
-                const double new_cost = m * double{opt_.costs.diag} + s * double{opt_.costs.ortho};
+                // Ίδια κόστη με το A*: το ευθύ κομμάτι είναι οριζόντιο αν |dx| > |dy|.
+                const SearchCosts::Moves mv = opt_.costs.moves(pi.layer.index());
+                const double straight = ax > ay ? double{mv.h} : double{mv.v};
+                const double new_cost = m * double{mv.d} + s * straight;
                 const double old_cost = cost_[j] - cost_[i];
                 // Στροφές: εσωτερικές του i..j και στους κόμβους i, j (συνδέσεις με
                 // τα p[i-1], p[j+1]), ώστε κάθε αλλαγή να μειώνει αυστηρά το

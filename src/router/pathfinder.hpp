@@ -50,6 +50,10 @@ public:
     [[nodiscard]] Occupancy&       occupancy() noexcept { return occ_; }
     [[nodiscard]] const Occupancy& occupancy() const noexcept { return occ_; }
 
+    /// Τα κόστη που χρησιμοποιεί το A* (με τις κατευθύνσεις των layers του board):
+    /// τα ίδια πρέπει να πάρει και ο optimizer.
+    [[nodiscard]] const SearchCosts& costs() const noexcept { return opt_.costs; }
+
 private:
     struct NetTask {
         NetId                               net;

@@ -52,7 +52,6 @@ void Occupancy::clear() noexcept {
     std::fill(usage_.begin(), usage_.end(), std::uint16_t{0});
     std::fill(halo_track_.begin(), halo_track_.end(), std::uint16_t{0});
     std::fill(halo_via_.begin(), halo_via_.end(), std::uint16_t{0});
-    for (grid::GridCell& c : grid_.cells()) c.present_cost = 0.0f;
 }
 
 void Occupancy::next_token() noexcept {
@@ -70,7 +69,6 @@ void Occupancy::stamp(CellIndex c, const Stencil& st, std::vector<std::uint16_t>
     const auto H = static_cast<std::int32_t>(grid_.height());
     const std::uint32_t base = c.value() - static_cast<std::uint32_t>(p.y) * grid_.stride_y() -
                                static_cast<std::uint32_t>(p.x);  // αρχή του layer
-    const bool track = &halo == &halo_track_;
     for (const Offset o : st) {
         const std::int32_t x = p.x + o.dx, y = p.y + o.dy;
         if (x < 0 || y < 0 || x >= W || y >= H) continue;
@@ -78,7 +76,6 @@ void Occupancy::stamp(CellIndex c, const Stencil& st, std::vector<std::uint16_t>
         if (stamps[i] == token_) continue;  // ήδη μετρημένο για αυτό το net
         stamps[i] = token_;
         halo[i] = static_cast<std::uint16_t>(static_cast<int>(halo[i]) + delta);
-        if (track) grid_.at(CellIndex{i}).present_cost = present_ * static_cast<float>(halo[i]);
     }
 }
 
@@ -95,13 +92,6 @@ void Occupancy::add(const NetRoute& r, int delta) {
             stamp(c, tv_, halo_via_, stamp_via_, delta);      // vias άλλων γύρω από το track
         }
     }
-}
-
-void Occupancy::set_present_factor(float f) noexcept {
-    present_ = f;
-    auto cells = grid_.cells();
-    for (std::size_t i = 0; i < cells.size(); ++i)
-        cells[i].present_cost = present_ * static_cast<float>(halo_track_[i]);
 }
 
 std::size_t Occupancy::conflicts(const NetRoute& r) const noexcept {
