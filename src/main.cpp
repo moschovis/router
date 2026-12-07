@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+//
+// autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
+//
+// Exit codes:
+//   0  όλα τα nets δρομολογήθηκαν χωρίς conflicts
+//   1  λάθος (ορίσματα, I/O, μη έγκυρο DSN)
+//   2  το SES γράφτηκε, αλλά η δρομολόγηση είναι ελλιπής (unroutable nets ή conflicts)
+#include "app/pipeline.hpp"
+#include "dsn/dsn_lexer.hpp"
+
+#include <charconv>
+#include <cstdio>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+void usage(const char* argv0) {
+    std::fprintf(stderr,
+                 "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]\n"
+                 "  --grid-res MM   grid step in mm (default: from DSN, else 0.1)\n"
+                 "  --max-iters N   PathFinder iterations (default: 50)\n",
+                 argv0);
+}
+
+template <typename T>
+std::optional<T> parse_number(std::string_view s) {
+    T v{};
+    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || p != s.data() + s.size()) return std::nullopt;
+    return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    namespace fs = std::filesystem;
+    std::string input, output;
+    pcb::app::PipelineOptions opt;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        const auto value = [&]() -> std::optional<std::string_view> {
+            if (i + 1 >= argc) return std::nullopt;
+            return std::string_view{argv[++i]};
+        };
+        if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
+        if (a == "-o") {
+            const auto v = value();
+            if (!v) { usage(argv[0]); return 1; }
+            output = *v;
+        } else if (a == "--grid-res") {
+            const auto v = value();
+            const auto mm = v ? parse_number<double>(*v) : std::nullopt;
+            if (!mm || !(*mm > 0.0) || *mm > 100.0) {
+                std::fprintf(stderr, "error: --grid-res expects a positive number of mm\n");
+                return 1;
+            }
+            opt.grid_step = pcb::mm(*mm);
+        } else if (a == "--max-iters") {
+            const auto v = value();
+            const auto n = v ? parse_number<int>(*v) : std::nullopt;
+            if (!n || *n < 1) {
+                std::fprintf(stderr, "error: --max-iters expects an integer >= 1\n");
+                return 1;
+            }
+            opt.max_iterations = *n;
+        } else if (!a.empty() && a[0] == '-') {
+            std::fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
+            usage(argv[0]);
+            return 1;
+        } else if (input.empty()) {
+            input = a;
+        } else {
+            std::fprintf(stderr, "error: more than one input file\n");
+            return 1;
+        }
+    }
+    if (input.empty() || output.empty()) { usage(argv[0]); return 1; }
+
+    std::ifstream in{input, std::ios::binary};
+    if (!in) { std::fprintf(stderr, "error: cannot open '%s'\n", input.c_str()); return 1; }
+    const std::string dsn{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+
+    opt.session_name = fs::path{output}.filename().string();
+    opt.design_name = fs::path{input}.filename().string();
+
+    pcb::app::PipelineResult res;
+    std::ostringstream ses;  // το αρχείο γράφεται μόνο αν το pipeline τελειώσει
+    try {
+        res = pcb::app::run_pipeline(dsn, ses, opt);
+    } catch (const pcb::dsn::DsnError& e) {
+        std::fprintf(stderr, "%s: error: %s\n", input.c_str(), e.what());  // το what() έχει γραμμή/στήλη
+        return 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+
+    std::ofstream out{output, std::ios::binary};
+    out << ses.str();
+    out.close();
+    if (!out) { std::fprintf(stderr, "error: cannot write '%s'\n", output.c_str()); return 1; }
+
+    for (const std::string& w : res.warnings) std::fprintf(stderr, "warning: %s\n", w.c_str());
+
+    const auto& t = res.times;
+    std::printf("grid        %u x %u x %u\n", res.grid_w, res.grid_h, res.grid_layers);
+    std::printf("timing      parse %.1f ms | grid %.1f ms | route %.1f ms | export %.1f ms | total %.1f ms\n",
+                t.parse_ms, t.grid_ms, t.route_ms, t.export_ms, t.total_ms());
+    std::printf("routed      %zu / %zu nets in %d iteration(s), %zu conflict cell(s)\n",
+                res.nets_routed, res.nets_total, res.iterations, res.conflicts);
+    std::printf("wires       %zu path(s), %zu segment(s), %.3f mm total length\n",
+                res.ses.wires, res.ses.segments, res.ses.length_nm / 1e6);
+    std::printf("vias        %zu\n", res.ses.vias);
+    for (const std::string& n : res.unroutable) std::printf("unroutable  %s\n", n.c_str());
+    std::printf("output      %s\n", output.c_str());
+
+    return res.complete() ? 0 : 2;
+}

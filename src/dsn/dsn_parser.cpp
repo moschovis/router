@@ -156,6 +156,7 @@ public:
         const Token root = expect_word();
         if (root.text != "pcb" && root.text != "PCB")
             lex_.fail(root, "expected (pcb ...) at top level, got '" + std::string{root.text} + "'");
+        if (lex_.peek().is_word()) design_name_ = lex_.next().text;
         children([&](const Token& head) {
             if (head.is("structure"))      structure();
             else if (head.is("placement")) placement();
@@ -529,6 +530,8 @@ private:
             }
         }
 
+        res.design_name  = std::string{design_name_};
+        res.via_padstack = std::string{via_padstack_};
         res.warnings = std::move(warnings_);
         return res;
     }
@@ -615,6 +618,7 @@ private:
     std::vector<BoundaryDef>                           boundaries_;
     std::optional<Coord>                               track_width_, clearance_, grid_step_;
     std::string_view                                   via_padstack_;
+    std::string_view                                   design_name_;
     std::unordered_map<std::string_view, PadstackDef>  padstacks_;
     std::unordered_map<std::string_view, ImageDef>     images_;
     std::vector<PlaceDef>                              places_;

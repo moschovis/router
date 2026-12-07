@@ -30,6 +30,19 @@ add_library(router_core
 target_link_libraries(router_core PUBLIC pcb_core)
 target_compile_options(router_core PRIVATE ${PCB_WARNINGS})
 
+# SES export + end-to-end pipeline (κοινό για το CLI και το e2e test).
+add_library(pipeline_core
+  src/export/ses_exporter.cpp
+  src/app/pipeline.cpp
+)
+target_link_libraries(pipeline_core PUBLIC router_core)
+target_compile_options(pipeline_core PRIVATE ${PCB_WARNINGS})
+
+# CLI: autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
+add_executable(autorouter src/main.cpp)
+target_link_libraries(autorouter PRIVATE pipeline_core)
+target_compile_options(autorouter PRIVATE ${PCB_WARNINGS})
+
 enable_testing()
 
 add_executable(model_compile_check src/model/model_compile_check.cpp)
@@ -48,3 +61,8 @@ add_executable(router_test tests/router_test.cpp)
 target_link_libraries(router_test PRIVATE router_core)
 target_compile_options(router_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME router_test COMMAND router_test)
+
+add_executable(e2e_test tests/e2e_test.cpp)
+target_link_libraries(e2e_test PRIVATE pipeline_core)
+target_compile_options(e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME e2e_test COMMAND e2e_test)

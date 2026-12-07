@@ -1,0 +1,236 @@
+// End-to-end: DSN → grid → PathFinder → SES, και έλεγχος του SES που παράγεται.
+#include "app/pipeline.hpp"
+#include "dsn/dsn_lexer.hpp"
+#include "export/ses_exporter.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace pcb;
+
+static int failures = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++failures; } \
+    } while (0)
+
+// Board 30 × 20 mm σε στυλ KiCad (um, y προς τα πάνω, άρα αρνητικά y).
+//   N1:             R1-1 (F.Cu, SMD) ↔ R2-1 (B.Cu, SMD)   → χρειάζεται via
+//   "Net-(R1-Pad2)": R1-2, R2-2 και J1-1 (through-hole)   → 3-pin δέντρο
+constexpr std::string_view kDsn = R"DSN(
+(pcb "C:\boards\e2e.dsn"
+  (parser (string_quote ") (space_in_quoted_tokens on) (host_cad "KiCad's Pcbnew"))
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu (type signal) (property (index 0)))
+    (layer B.Cu (type signal) (property (index 1)))
+    (boundary (path pcb 0  0 0  30000 0  30000 -20000  0 -20000  0 0))
+    (via "Via[0-1]_600:300_um")
+    (rule (width 250) (clearance 200))
+  )
+  (placement
+    (component Res (place R1 8000 -6000 front 0) (place R2 22000 -6000 back 0))
+    (component Conn (place J1 15000 -15000 front 0))
+  )
+  (library
+    (image Res
+      (pin SmdPad 1 -1500 0)
+      (pin SmdPad 2 1500 0)
+    )
+    (image Conn (pin ThPad 1 0 0))
+    (padstack SmdPad (shape (rect F.Cu -500 -500 500 500)) (attach off))
+    (padstack ThPad (shape (circle F.Cu 1700)) (shape (circle B.Cu 1700)) (attach off))
+    (padstack "Via[0-1]_600:300_um"
+      (shape (circle F.Cu 600)) (shape (circle B.Cu 600)) (attach off))
+  )
+  (network
+    (net N1 (pins R1-1 R2-1))
+    (net "Net-(R1-Pad2)" (pins R1-2 R2-2 J1-1))
+  )
+)
+)DSN";
+
+// -- Μικρός S-expression reader πάνω στον Lexer του project --------------------
+
+struct Node {
+    bool              list = false;
+    std::string       atom;  ///< για λέξεις
+    std::vector<Node> kids;  ///< για λίστες
+
+    [[nodiscard]] std::string head() const { return list && !kids.empty() ? kids[0].atom : ""; }
+    [[nodiscard]] const Node* child(std::string_view h) const {
+        for (const Node& k : kids) if (k.head() == h) return &k;
+        return nullptr;
+    }
+    [[nodiscard]] std::vector<const Node*> children(std::string_view h) const {
+        std::vector<const Node*> v;
+        for (const Node& k : kids) if (k.head() == h) v.push_back(&k);
+        return v;
+    }
+};
+
+static Node read_list(dsn::Lexer& lx) {  // το '(' έχει ήδη καταναλωθεί
+    Node n{true, {}, {}};
+    for (;;) {
+        const dsn::Token t = lx.next();
+        if (t.kind == dsn::TokenKind::RParen) return n;
+        if (t.kind == dsn::TokenKind::End) throw std::runtime_error("unbalanced: missing ')'");
+        if (t.kind == dsn::TokenKind::LParen) n.kids.push_back(read_list(lx));
+        else n.kids.push_back(Node{false, std::string{t.text}, {}});
+    }
+}
+
+/// Ένα top-level list και τίποτα άλλο μετά. Ρίχνει αν η σύνταξη δεν είναι σωστή.
+static Node parse_sexpr(std::string_view text) {
+    dsn::Lexer lx{text};
+    if (lx.next().kind != dsn::TokenKind::LParen) throw std::runtime_error("expected '('");
+    Node root = read_list(lx);
+    if (lx.next().kind != dsn::TokenKind::End) throw std::runtime_error("trailing data");
+    return root;
+}
+
+static bool is_int(const std::string& s, long long& v) {
+    try {
+        std::size_t used = 0;
+        v = std::stoll(s, &used);
+        return used == s.size();
+    } catch (...) { return false; }
+}
+
+// -- Tests ------------------------------------------------------------------
+
+static void test_simplify() {
+    grid::RoutingGrid rg;
+    rg.xf = grid::GridTransform{{0, 0}, mm(0.1)};
+    rg.grid = grid::Grid3D{10, 10, 2};
+    const auto C = [&](int x, int y, int z) { return rg.grid.index({x, y, LayerId::from_index(std::size_t(z))}); };
+
+    router::NetRoute r;
+    r.net = NetId{0};
+    r.routed = true;
+    r.segments.push_back({C(0, 0, 0), C(1, 0, 0), C(2, 0, 0), C(3, 0, 0),  // →
+                          C(3, 1, 0), C(3, 2, 0),                          // ↑
+                          C(4, 3, 0), C(5, 4, 0),                          // ↗
+                          C(5, 4, 1), C(5, 5, 1)});                        // via, ↑ στο B.Cu
+    const ses::NetGeometry g = ses::simplify_route(rg, r);
+
+    CHECK(g.wires.size() == 2);
+    if (g.wires.size() == 2) {
+        const std::vector<Point> w0{{0, 0}, {mm(0.3), 0}, {mm(0.3), mm(0.2)}, {mm(0.5), mm(0.4)}};
+        CHECK(g.wires[0].layer == LayerId{0} && g.wires[0].points == w0);
+        const std::vector<Point> w1{{mm(0.5), mm(0.4)}, {mm(0.5), mm(0.5)}};
+        CHECK(g.wires[1].layer == LayerId{1} && g.wires[1].points == w1);
+    }
+    CHECK(g.vias.size() == 1 && g.vias[0] == (Point{mm(0.5), mm(0.4)}));
+    const double expect = mm(0.3) + mm(0.2) + 2 * std::sqrt(2.0) * mm(0.1) + mm(0.1);
+    CHECK(std::fabs(g.length_nm - expect) < 1.0);
+
+    CHECK(ses::quote("GND") == "GND");
+    CHECK(ses::quote("Net-(R1-Pad2)") == "\"Net-(R1-Pad2)\"");
+    CHECK(ses::quote("") == "\"\"");
+}
+
+static void test_end_to_end() {
+    std::ostringstream out;
+    app::PipelineOptions opt;
+    opt.session_name = "e2e.ses";
+    const app::PipelineResult res = app::run_pipeline(kDsn, out, opt);
+    const std::string ses = out.str();
+
+    CHECK(res.complete());
+    CHECK(res.nets_total == 2 && res.nets_routed == 2);
+    CHECK(res.ses.nets == 2 && res.ses.wires >= 2 && res.ses.vias >= 1);
+    CHECK(res.ses.length_nm > mm(14));  // R1 → R2 απέχουν τουλάχιστον 14 mm
+    CHECK(res.grid_w == 301 && res.grid_h == 201 && res.grid_layers == 2);
+    CHECK(!ses.empty());
+
+    Node root;
+    try { root = parse_sexpr(ses); } catch (const std::exception& e) {
+        std::printf("FAIL: SES is not a valid S-expression: %s\n", e.what());
+        ++failures;
+        return;
+    }
+    CHECK(root.head() == "session" && root.kids.size() >= 2 && root.kids[1].atom == "e2e.ses");
+    const Node* base = root.child("base_design");
+    CHECK(base && base->kids.size() == 2 && base->kids[1].atom == "C:\\boards\\e2e.dsn");
+
+    const Node* routes = root.child("routes");
+    CHECK(routes != nullptr);
+    if (!routes) return;
+    const Node* resol = routes->child("resolution");
+    CHECK(resol && resol->kids.size() == 3 && resol->kids[1].atom == "um" && resol->kids[2].atom == "10");
+
+    // Via padstack δηλωμένο στο library_out, με το όνομα από το DSN.
+    const Node* lib = routes->child("library_out");
+    const Node* ps = lib ? lib->child("padstack") : nullptr;
+    CHECK(ps && ps->kids.size() >= 2 && ps->kids[1].atom == "Via[0-1]_600:300_um");
+    if (ps) CHECK(ps->children("shape").size() == 2);
+
+    const Node* network = routes->child("network_out");
+    CHECK(network != nullptr);
+    if (!network) return;
+
+    // Όρια σε μονάδες 0.1 µm: x ∈ [0, 300000], y ∈ [-200000, 0].
+    const auto in_board = [](long long x, long long y) {
+        return x >= 0 && x <= 300'000 && y >= -200'000 && y <= 0;
+    };
+    std::set<std::string> nets;
+    std::size_t wires = 0, vias = 0;
+    for (const Node* net : network->children("net")) {
+        CHECK(net->kids.size() >= 2);
+        nets.insert(net->kids[1].atom);
+        for (const Node* w : net->children("wire")) {
+            ++wires;
+            const Node* path = w->child("path");
+            CHECK(path != nullptr);
+            if (!path) continue;
+            const auto& k = path->kids;  // path LAYER WIDTH x y x y ...
+            CHECK(k.size() >= 7 && (k.size() - 3) % 2 == 0);
+            CHECK(k[1].atom == "F.Cu" || k[1].atom == "B.Cu");
+            CHECK(k[2].atom == "2500");  // 250 µm
+            std::vector<std::pair<long long, long long>> pts;
+            for (std::size_t i = 3; i + 1 < k.size(); i += 2) {
+                long long x = 0, y = 0;
+                CHECK(is_int(k[i].atom, x) && is_int(k[i + 1].atom, y));
+                CHECK(in_board(x, y));
+                pts.emplace_back(x, y);
+            }
+            // Απλοποίηση: όχι μηδενικά τμήματα, όχι 3 συγγραμμικά διαδοχικά σημεία.
+            for (std::size_t i = 1; i < pts.size(); ++i) CHECK(pts[i] != pts[i - 1]);
+            for (std::size_t i = 2; i < pts.size(); ++i) {
+                const long long ax = pts[i - 1].first - pts[i - 2].first, ay = pts[i - 1].second - pts[i - 2].second;
+                const long long bx = pts[i].first - pts[i - 1].first, by = pts[i].second - pts[i - 1].second;
+                CHECK(!(ax * by - ay * bx == 0 && ax * bx + ay * by > 0));
+            }
+        }
+        for (const Node* v : net->children("via")) {
+            ++vias;
+            CHECK(v->kids.size() == 4 && v->kids[1].atom == "Via[0-1]_600:300_um");
+            long long x = 0, y = 0;
+            CHECK(v->kids.size() == 4 && is_int(v->kids[2].atom, x) && is_int(v->kids[3].atom, y) && in_board(x, y));
+        }
+    }
+    CHECK((nets == std::set<std::string>{"N1", "Net-(R1-Pad2)"}));
+    CHECK(wires == res.ses.wires && vias == res.ses.vias);
+}
+
+static void test_invalid_dsn() {
+    std::ostringstream out;
+    bool threw = false;
+    try { (void)app::run_pipeline("(pcb x (structure (layer F.Cu)", out); }
+    catch (const dsn::DsnError&) { threw = true; }
+    CHECK(threw && out.str().empty());
+}
+
+int main() {
+    test_simplify();
+    test_end_to_end();
+    test_invalid_dsn();
+    if (failures == 0) std::printf("e2e_test: all tests passed\n");
+    return failures == 0 ? 0 : 1;
+}

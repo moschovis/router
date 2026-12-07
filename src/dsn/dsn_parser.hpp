@@ -28,6 +28,10 @@ namespace pcb::dsn {
 
 struct ParseResult {
     Board                    board;
+    /// Όνομα από το (pcb NAME ...): το KiCad γράφει τη διαδρομή του αρχείου.
+    std::string              design_name;
+    /// Padstack του (structure (via NAME)), π.χ. "Via[0-1]_600:300_um". Κενό αν λείπει.
+    std::string              via_padstack;
     /// Μη μοιραία θέματα: προσεγγίσεις σχημάτων, άγνωστα pins σε nets κ.λπ.
     std::vector<std::string> warnings;
 };
