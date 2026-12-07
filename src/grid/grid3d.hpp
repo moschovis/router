@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -176,8 +177,12 @@ public:
     [[nodiscard]] bool visited(CellIndex i) const noexcept {
         return entries_[i.index()].token == token_;
     }
-    /// g-cost στην τρέχουσα αναζήτηση, ή +∞ αν δεν έχει επισκεφθεί.
-    [[nodiscard]] float g(CellIndex i) const noexcept;
+    /// g-cost στην τρέχουσα αναζήτηση, ή +∞ αν δεν έχει επισκεφθεί. Inline:
+    /// καλείται σε κάθε relax/pop του A*, και είναι ένα load + μία σύγκριση epoch.
+    [[nodiscard]] float g(CellIndex i) const noexcept {
+        const Entry& e = entries_[i.index()];
+        return e.token == token_ ? e.g : std::numeric_limits<float>::infinity();
+    }
     [[nodiscard]] CellIndex parent(CellIndex i) const noexcept {
         return visited(i) ? entries_[i.index()].parent : CellIndex::invalid();
     }

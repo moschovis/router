@@ -44,6 +44,7 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     router::PathFinderOptions popt;
     popt.max_iterations = opt.max_iterations;
     popt.costs.wrong_way = opt.wrong_way;
+    popt.costs.via = opt.via_cost;
     router::PathFinder pf{board, rg, popt};
     router::RouteResult routed = pf.run();
     res.times.route_ms = ms_since(t0);

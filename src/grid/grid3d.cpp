@@ -53,9 +53,4 @@ void SearchState::begin_search() noexcept {
     }
 }
 
-float SearchState::g(CellIndex i) const noexcept {
-    const Entry& e = entries_[i.index()];
-    return e.token == token_ ? e.g : std::numeric_limits<float>::infinity();
-}
-
 }  // namespace pcb::grid

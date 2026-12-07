@@ -23,7 +23,8 @@ struct PipelineOptions {
     std::optional<Coord> grid_step;        ///< nullopt → από το DSN / προεπιλογή 0.1 mm
     std::optional<Coord> edge_clearance;   ///< nullopt → DesignRules (προεπιλογή 0.5 mm)
     int                  max_iterations = 50;
-    float                wrong_way      = 1.5f;  ///< layer direction bias (1 = καμία προτίμηση)
+    float                wrong_way      = 1.25f; ///< layer direction bias (1 = καμία προτίμηση)
+    float                via_cost       = 20.0f; ///< base κόστος via (σε βήματα grid)
     bool                 optimize       = true;  ///< post-route smoothing / via removal
     std::string          session_name   = "routed.ses";
     std::string          design_name;      ///< κενό → το όνομα του (pcb ..) στο DSN

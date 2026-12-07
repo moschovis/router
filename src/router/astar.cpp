@@ -77,20 +77,44 @@ float AStar::step_cost(CellIndex to, float base) const noexcept {
     return (base + costs_.history_factor * static_cast<float>(c.history_cost)) * (1.0f + present);
 }
 
-float AStar::heuristic(std::int32_t x, std::int32_t y) const noexcept {
-    const std::int32_t dx = x < tx0_ ? tx0_ - x : (x > tx1_ ? x - tx1_ : 0);
-    const std::int32_t dy = y < ty0_ ? ty0_ - y : (y > ty1_ ? y - ty1_ : 0);
-    if (!costs_.allow_diagonal) return h_ortho_ * static_cast<float>(dx + dy);
-    const std::int32_t lo = std::min(dx, dy), hi = std::max(dx, dy);
-    return h_ortho_ * static_cast<float>(hi - lo) + h_diag_ * static_cast<float>(lo);
+namespace {
+
+/// Κάτω φράγμα του κόστους για μετατόπιση (dx, dy) ≥ 0 με κινήσεις κόστους
+/// a (οριζόντια), b (κάθετη), d (διαγώνια): η τιμή του LP
+///     min a·h + b·v + d·k   με   h + k ≥ dx,  v + k ≥ dy
+/// στις κορυφές του. Μονότονη και υποπροσθετική, άρα consistent heuristic.
+inline float planar_lb(std::int32_t dx, std::int32_t dy, float a, float b, float d, bool diag) noexcept {
+    const float fx = static_cast<float>(dx), fy = static_cast<float>(dy);
+    const float straight = a * fx + b * fy;
+    if (!diag) return straight;
+    const float lo = std::min(fx, fy);
+    const float mixed = d * lo + a * (fx - lo) + b * (fy - lo);
+    return std::min(straight, std::min(mixed, d * std::max(fx, fy)));
+}
+
+inline std::int32_t gap(std::int32_t v, std::int32_t lo, std::int32_t hi) noexcept {
+    return v < lo ? lo - v : (v > hi ? v - hi : 0);
+}
+
+}  // namespace
+
+float AStar::heuristic(std::int32_t x, std::int32_t y, std::size_t z) const noexcept {
+    const bool diag = costs_.allow_diagonal;
+    // Αλλαγή layer: ≥ 1 via + φθηνότερη επίπεδη απόσταση ως οποιοδήποτε target.
+    const float leave = h_via_ + planar_lb(gap(x, tx0_, tx1_), gap(y, ty0_, ty1_), h_ortho_, h_ortho_, h_diag_, diag);
+    const LayerHeuristic& l = lh_[z];
+    if (!l.any) return leave;  // κανένα target σε αυτό το layer: via σίγουρα
+    // Παραμονή στο layer: κόστη με το direction bias του, ως τα targets του layer.
+    const float stay = planar_lb(gap(x, l.x0, l.x1), gap(y, l.y0, l.y1), l.h, l.v, l.d, diag);
+    return std::min(stay, leave);
 }
 
 inline void AStar::relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y,
-                         float base, float mult) noexcept {
+                         std::size_t z, float base, float mult) noexcept {
     const float ng = g_from + step_cost(to, base) * mult;
     if (ng < state_.g(to)) {
         state_.visit(to, ng, from);
-        heap_push({ng + heuristic(x, y), ng, to});
+        heap_push({ng + heuristic(x, y, z), ng, to});
     }
 }
 
@@ -111,11 +135,19 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         target_token_ = 1;
     }
 
-    // Heuristic: τα φθηνότερα κόστη κίνησης σε οποιοδήποτε layer, ώστε να μένει
-    // admissible και με direction bias (και αν wrong_way < 1).
+    // Heuristic (layer-aware, βλ. astar.hpp): για την αλλαγή layer τα
+    // φθηνότερα κόστη κίνησης οποιουδήποτε layer, για την παραμονή τα κόστη του
+    // layer με το direction bias του. Admissible και αν wrong_way < 1.
     const float f = costs_.wrong_way;
     h_ortho_ = costs_.ortho * std::min(1.0f, f);
     h_diag_ = std::min(costs_.diag * std::min(1.0f, 0.5f * (1.0f + f)), 2.0f * h_ortho_);
+    const std::size_t nl = std::min<std::size_t>(grid_.layers(), lh_.size());
+    h_via_ = nl > 1 ? std::max(0.0f, costs_.via) : std::numeric_limits<float>::infinity();
+    for (std::size_t z = 0; z < nl; ++z) {
+        const SearchCosts::Moves mv = costs_.moves(z);
+        lh_[z] = LayerHeuristic{};
+        lh_[z].h = mv.h; lh_[z].v = mv.v; lh_[z].d = mv.d;
+    }
 
     tx0_ = ty0_ = std::numeric_limits<std::int32_t>::max();
     tx1_ = ty1_ = std::numeric_limits<std::int32_t>::min();
@@ -124,12 +156,16 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         const GridPos p = grid_.pos(t);
         tx0_ = std::min(tx0_, p.x); tx1_ = std::max(tx1_, p.x);
         ty0_ = std::min(ty0_, p.y); ty1_ = std::max(ty1_, p.y);
+        LayerHeuristic& l = lh_[p.layer.index()];
+        l.any = true;
+        l.x0 = std::min(l.x0, p.x); l.x1 = std::max(l.x1, p.x);
+        l.y0 = std::min(l.y0, p.y); l.y1 = std::max(l.y1, p.y);
     }
     for (const CellIndex s : sources) {
         if (state_.visited(s)) continue;
         state_.visit(s, 0.0f, CellIndex::invalid());
         const GridPos p = grid_.pos(s);
-        heap_push({heuristic(p.x, p.y), 0.0f, s});
+        heap_push({heuristic(p.x, p.y, p.layer.index()), 0.0f, s});
     }
 
     const std::int32_t W = static_cast<std::int32_t>(grid_.width());
@@ -153,10 +189,10 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         // έλεγχο corner cutting των διαγωνίων.
         bool open_xm = false, open_xp = false, open_ym = false, open_yp = false;
         const CellIndex xm{ci - 1}, xp{ci + 1}, ym{ci - sy}, yp{ci + sy};
-        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, mv.h); }
-        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, mv.h); }
-        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, mv.v); }
-        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, mv.v); }
+        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, z, mv.h); }
+        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, z, mv.h); }
+        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, z, mv.v); }
+        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, z, mv.v); }
 
         // Διαγώνιες: μόνο αν και οι δύο ορθογώνιοι γείτονες είναι ανοιχτοί (no
         // corner cutting). Η απόσταση από tracks άλλων nets ελέγχεται από το halo.
@@ -164,7 +200,7 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
             const auto diag = [&](bool oa, bool ob, CellIndex to, std::int32_t x, std::int32_t y) {
                 if (!oa || !ob) return;
                 if (!grid_.at(to).passable_for(net)) return;
-                relax(cur.cell, cur.g, to, x, y, mv.d);
+                relax(cur.cell, cur.g, to, x, y, z, mv.d);
             };
             diag(open_xm, open_ym, CellIndex{ci - 1 - sy}, p.x - 1, p.y - 1);
             diag(open_xp, open_ym, CellIndex{ci + 1 - sy}, p.x + 1, p.y - 1);
@@ -174,17 +210,17 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
 
         // Vias: z ± 1 στο ίδιο (x, y). Το κόστος via δεν εξαρτάται από το bias.
         const GridCell& here = grid_.at(cur.cell);
-        const auto via = [&](CellIndex to) {
+        const auto via = [&](CellIndex to, std::size_t tz) {
             const GridCell& there = grid_.at(to);
             if (!there.passable_for(net)) return;
             const bool own_pin = here.has(CellFlag::Pin) && there.has(CellFlag::Pin) &&
                                  here.owner == net && there.owner == net;
-            if (own_pin) { relax(cur.cell, cur.g, to, p.x, p.y, costs_.via); return; }  // μέσα από την οπή
+            if (own_pin) { relax(cur.cell, cur.g, to, p.x, p.y, tz, costs_.via); return; }  // μέσα από την οπή
             if (here.has(CellFlag::ViaForbidden) || there.has(CellFlag::ViaForbidden)) return;
-            relax(cur.cell, cur.g, to, p.x, p.y, costs_.via, via_penalty(cur.cell, to));
+            relax(cur.cell, cur.g, to, p.x, p.y, tz, costs_.via, via_penalty(cur.cell, to));
         };
-        if (z > 0) via(CellIndex{ci - sz});
-        if (z + 1 < L) via(CellIndex{ci + sz});
+        if (z > 0) via(CellIndex{ci - sz}, z - 1);
+        if (z + 1 < L) via(CellIndex{ci + sz}, z + 1);
     }
 
     if (!found) return found;

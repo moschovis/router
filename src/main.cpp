@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
 //
 // autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--edge-clearance MM]
-//            [--wrong-way-penalty X] [--no-optimize]
+//            [--wrong-way-penalty X] [--via-cost C] [--no-optimize]
 //
 // Exit codes:
 //   0  όλα τα nets δρομολογήθηκαν χωρίς conflicts
@@ -26,12 +26,14 @@ namespace {
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]\n"
-                 "                 [--edge-clearance MM] [--wrong-way-penalty X] [--no-optimize]\n"
+                 "                 [--edge-clearance MM] [--wrong-way-penalty X] [--via-cost C]\n"
+                 "                 [--no-optimize]\n"
                  "  --grid-res MM   grid step in mm (default: from DSN, else 0.1)\n"
                  "  --max-iters N   PathFinder iterations (default: 50)\n"
                  "  --edge-clearance MM  copper to board outline in mm (default: 0.5)\n"
                  "  --wrong-way-penalty X  cost multiplier for moves against a layer's preferred\n"
-                 "                       direction (F.Cu horizontal, B.Cu vertical); 1 = off (default: 1.5)\n"
+                 "                       direction (F.Cu horizontal, B.Cu vertical); 1 = off (default: 1.25)\n"
+                 "  --via-cost C    cost of a layer change, in grid steps of track (default: 20)\n"
                  "  --no-optimize   skip post-route smoothing / via removal\n",
                  argv0);
 }
@@ -86,6 +88,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             opt.wrong_way = static_cast<float>(*f);
+        } else if (a == "--via-cost") {
+            const auto v = value();
+            const auto f = v ? parse_number<double>(*v) : std::nullopt;
+            if (!f || !(*f >= 0.0) || *f > 1e4) {
+                std::fprintf(stderr, "error: --via-cost expects a number >= 0\n");
+                return 1;
+            }
+            opt.via_cost = static_cast<float>(*f);
         } else if (a == "--max-iters") {
             const auto v = value();
             const auto n = v ? parse_number<int>(*v) : std::nullopt;

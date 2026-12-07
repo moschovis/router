@@ -71,7 +71,7 @@ centreline too close to a pad of another net. Through-hole pads span every layer
 the back side really are on the back side.
 
 ### A* that doesn't allocate
-- Straight moves, 45° diagonals that **never cut corners**, and vias between layers (cost 10).
+- Straight moves, 45° diagonals that **never cut corners**, and vias between layers (cost 20). A layer-aware A* heuristic and a per-layer direction bias (F.Cu horizontal, B.Cu vertical) keep searches tight.
 - A hand-rolled flat binary heap keeps its capacity between searches. Once it has grown, the search
   loop makes **no heap allocations**, and a test checks this.
 - Per-search state resets in **O(1)** with a token trick, instead of clearing millions of cells.
@@ -139,13 +139,15 @@ ctest --test-dir build --output-on-failure
 
 ```
 autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]
-                 [--edge-clearance MM] [--wrong-way-penalty X] [--no-optimize]
+                 [--edge-clearance MM] [--wrong-way-penalty X] [--via-cost C]
+                 [--no-optimize]
 
   --grid-res MM          grid step in mm (default: from the DSN, else 0.1)
   --max-iters N          PathFinder iterations (default: 50)
   --edge-clearance MM    copper to board outline in mm (default: 0.5)
   --wrong-way-penalty X  layer direction bias: moves against a layer's preferred direction
-                         (F.Cu horizontal, B.Cu vertical) cost X times more; 1 = off (default: 1.5)
+                         (F.Cu horizontal, B.Cu vertical) cost X times more; 1 = off (default: 1.25)
+  --via-cost C           cost of a layer change, in grid steps of track (default: 20)
   --no-optimize          skip post-route smoothing / via removal
 ```
 

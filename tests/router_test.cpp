@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
@@ -435,6 +436,115 @@ static void test_astar_zero_alloc() {
     if (g_allocs != before) std::printf("  A* allocated %zu times in 50 searches\n", g_allocs - before);
 }
 
+// 7b. Βελτιστότητα του layer-aware heuristic: σε τυχαία grids με εμπόδια,
+//     ViaForbidden, direction bias και διάφορα κόστη via, το κόστος της
+//     διαδρομής του A* πρέπει να ισούται με αυτό ενός brute-force Dijkstra.
+static double move_cost(const Grid3D& g, const SearchCosts& c, CellIndex a, CellIndex b) {
+    const GridPos p = g.pos(a), q = g.pos(b);
+    if (p.layer != q.layer) return c.via;
+    const auto mv = c.moves(p.layer.index());
+    if (p.x != q.x && p.y != q.y) return mv.d;
+    return p.x != q.x ? mv.h : mv.v;
+}
+
+static double dijkstra(const Grid3D& g, const SearchCosts& c, std::span<const CellIndex> src,
+                       std::span<const CellIndex> dst) {
+    std::vector<double> dist(g.size(), INFINITY);
+    std::vector<char> is_dst(g.size(), 0);
+    for (CellIndex t : dst) is_dst[t.index()] = 1;
+    using QE = std::pair<double, std::uint32_t>;
+    std::vector<QE> pq;
+    const auto push = [&](double d, CellIndex i) {
+        if (d < dist[i.index()]) { dist[i.index()] = d; pq.push_back({d, i.value()}); std::push_heap(pq.begin(), pq.end(), std::greater<>{}); }
+    };
+    for (CellIndex s : src) push(0.0, s);
+    const auto open = [&](std::int32_t x, std::int32_t y, std::size_t z) {
+        return x >= 0 && y >= 0 && x < std::int32_t(g.width()) && y < std::int32_t(g.height()) &&
+               g.at(g.index({x, y, LayerId{static_cast<std::uint8_t>(z)}})).passable_for(NetId{0});
+    };
+    while (!pq.empty()) {
+        std::pop_heap(pq.begin(), pq.end(), std::greater<>{});
+        const auto [d, ci] = pq.back();
+        pq.pop_back();
+        const CellIndex cur{ci};
+        if (d > dist[ci]) continue;
+        if (is_dst[ci]) return d;
+        const GridPos p = g.pos(cur);
+        const std::size_t z = p.layer.index();
+        const auto at = [&](std::int32_t x, std::int32_t y, std::size_t zz) { return g.index({x, y, LayerId{static_cast<std::uint8_t>(zz)}}); };
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy) {
+                if (!dx && !dy) continue;
+                if (!open(p.x + dx, p.y + dy, z)) continue;
+                if (dx && dy && (!c.allow_diagonal || !open(p.x + dx, p.y, z) || !open(p.x, p.y + dy, z))) continue;
+                const CellIndex n = at(p.x + dx, p.y + dy, z);
+                push(d + move_cost(g, c, cur, n), n);
+            }
+        for (int dz : {-1, 1}) {
+            const auto nz = static_cast<std::int64_t>(z) + dz;
+            if (nz < 0 || nz >= std::int64_t(g.layers()) || !open(p.x, p.y, std::size_t(nz))) continue;
+            const CellIndex n = at(p.x, p.y, std::size_t(nz));
+            if (g.at(cur).has(CellFlag::ViaForbidden) || g.at(n).has(CellFlag::ViaForbidden)) continue;
+            push(d + c.via, n);
+        }
+    }
+    return INFINITY;
+}
+
+static void test_astar_optimal_with_bias() {
+    std::uint32_t seed = 12345;
+    const auto rnd = [&](std::uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    std::size_t trials = 0, mismatches = 0, unreachable = 0;
+    for (const float ww : {1.0f, 1.25f, 1.5f, 3.0f})
+        for (const float via : {0.0f, 5.0f, 20.0f})
+            for (const bool diag : {true, false})
+                for (int rep = 0; rep < 6; ++rep) {
+                    Grid3D g{40, 30, 2};
+                    for (std::uint32_t i = 0; i < g.size(); ++i) {
+                        const std::uint32_t r = rnd(100);
+                        if (r < 22) g.at(CellIndex{i}).set(CellFlag::Obstacle);
+                        else if (r < 40) g.at(CellIndex{i}).set(CellFlag::ViaForbidden);
+                    }
+                    SearchCosts c;
+                    c.wrong_way = ww;
+                    c.via = via;
+                    c.allow_diagonal = diag;
+                    c.preferred[0] = Direction::Horizontal;
+                    c.preferred[1] = Direction::Vertical;
+                    const auto free_cell = [&](int layer) {
+                        for (;;) {
+                            const std::uint32_t z = layer >= 0 ? std::uint32_t(layer) : rnd(2);
+                            const CellIndex i = g.index({std::int32_t(rnd(40)), std::int32_t(rnd(30)), LayerId{static_cast<std::uint8_t>(z)}});
+                            if (g.at(i).passable_for(NetId{0})) return i;
+                        }
+                    };
+                    // Targets συχνά μόνο σε ένα layer (SMD), πηγές σε οποιοδήποτε.
+                    const int tl = rep % 3 == 2 ? -1 : rep % 2;
+                    std::vector<CellIndex> src{free_cell(-1)}, dst{free_cell(tl), free_cell(tl)};
+                    if (rep % 2) src.push_back(free_cell(-1));
+
+                    AStar astar{g, c};
+                    std::vector<CellIndex> path;
+                    const CellIndex found = astar.search(NetId{0}, src, dst, path);
+                    const double best = dijkstra(g, c, src, dst);
+                    ++trials;
+                    if (!found.valid()) {
+                        unreachable += std::isinf(best);
+                        if (!std::isinf(best)) ++mismatches;
+                        continue;
+                    }
+                    double cost = 0;
+                    for (std::size_t k = 1; k < path.size(); ++k) cost += move_cost(g, c, path[k - 1], path[k]);
+                    if (std::fabs(cost - best) > 1e-3 * std::max(1.0, best)) {
+                        ++mismatches;
+                        std::printf("  A* %.4f vs Dijkstra %.4f (ww %.2f via %.0f diag %d)\n", cost, best, ww, via, diag);
+                    }
+                }
+    std::printf("  A* optimality: %zu trials (%zu unreachable), %zu mismatches\n", trials, unreachable, mismatches);
+    CHECK(mismatches == 0);
+    CHECK(unreachable < trials / 2);
+}
+
 // 8. Layer direction bias: F.Cu οριζόντιο, B.Cu κάθετο. Ένα μακρύ κάθετο net
 //    (28 mm) διασταυρώνεται με ένα οριζόντιο. Με bias το κάθετο net πρέπει να
 //    κάνει την κάθετη διαδρομή του στο B.Cu, παρά το κόστος των 2 vias.
@@ -487,6 +597,7 @@ static void test_direction_bias() {
     // Κόστη: κάθετο βήμα στο F.Cu = 1.5, στο B.Cu = 1, διαγώνιο σε layer με
     // προτίμηση √2 · 1.25, via αμετάβλητο (10).
     SearchCosts c;
+    c.wrong_way = 1.5f;
     c.preferred[0] = Direction::Horizontal;
     c.preferred[1] = Direction::Vertical;
     const auto m0 = c.moves(0), m1 = c.moves(1), m2 = c.moves(2);
@@ -514,6 +625,7 @@ int main() {
     test_edge_hugging();
     test_concave_outline();
     test_astar_zero_alloc();
+    test_astar_optimal_with_bias();
     test_direction_bias();
     if (failures == 0) std::printf("router_test: all tests passed\n");
     return failures == 0 ? 0 : 1;

@@ -7,13 +7,13 @@
 //   διαγώνιες στο ίδιο layer                 κόστος diag   (√2)
 //     χωρίς corner cutting: και οι δύο ορθογώνιοι γείτονες πρέπει να είναι
 //     περάσιμοι για το net.
-//   via (±z) στο ίδιο (x, y)                 κόστος via    (10)
+//   via (±z) στο ίδιο (x, y)                 κόστος via    (20)
 //     επιτρέπεται μόνο αν κανένα από τα δύο κελιά δεν είναι ViaForbidden, εκτός
 //     αν είναι κελιά through-hole pin του ίδιου net (η οπή είναι ήδη via).
 //
 // Direction bias (SearchCosts::wrong_way, preferred): σε layer με προτιμώμενη
 // κατεύθυνση (F.Cu οριζόντια, B.Cu κάθετη στα boards του DSN parser), η κίνηση
-// κόντρα σε αυτήν κοστίζει ×wrong_way (1.5) και η διαγώνια ×(1 + wrong_way)/2.
+// κόντρα σε αυτήν κοστίζει ×wrong_way (1.25) και η διαγώνια ×(1 + wrong_way)/2.
 //
 // Κόστος εισόδου σε κελί n (PathFinder, McMurchie & Ebeling 1995):
 //     (base_move + history_factor · history(n)) · (1 + present(n))
@@ -23,10 +23,15 @@
 // ώστε να αποφεύγει τα κελιά όπου via θα παραβίαζε clearance άλλου net.
 //
 // ─── Heuristic ───────────────────────────────────────────────────────────────
-// Octile απόσταση (x/y) μέχρι το bounding box των targets, με τα φθηνότερα
-// κόστη κίνησης σε οποιοδήποτε layer. Είναι admissible και consistent, γιατί
-// κάθε κίνηση κοστίζει τουλάχιστον αυτά (πολλαπλασιαστές ≥ 1) και αγνοεί τα
-// vias (κόστος ≥ 0).
+// Layer-aware: από κόμβο στο layer z η διαδρομή είτε μένει στο z (και καταλήγει
+// σε target του z), είτε κάνει ≥ 1 via. Άρα
+//     h = min( P_z(απόσταση ως τα targets του z),  via + P_min(απόσταση ως όλα) )
+// όπου P_z = ακριβές κόστος χωρίς εμπόδια με τα κόστη (και το bias) του z, και
+// P_min με τα φθηνότερα κόστη κίνησης οποιουδήποτε layer. Κάθε όρος είναι
+// consistent (υποπροσθετικό κάτω φράγμα, πολλαπλασιαστές ≥ 1) και ένα via
+// κοστίζει ≥ via, άρα και το min. Χωρίς τον όρο του via, ένα SMD target στο
+// F.Cu "φαινόταν" εξίσου κοντά από το B.Cu και το A* πλημμύριζε και τα δύο
+// layers πριν βρει τη διαδρομή.
 //
 // ─── Reset ανάμεσα σε αναζητήσεις / nets: O(1) ──────────────────────────────
 // Κανένα πέρασμα σε όλο το grid: visited/g/parent με epoch token
@@ -51,6 +56,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -62,14 +68,16 @@ using grid::Grid3D;
 struct SearchCosts {
     float ortho          = 1.0f;
     float diag           = 1.41421356f;
-    float via            = 10.0f;
+    /// Base κόστος via σε βήματα track: 20 → ένα via αξίζει μόνο αν γλιτώνει
+    /// > 2 mm επίπεδης διαδρομής (grid 0.1 mm), ή > 8 mm κόντρα στο bias του layer.
+    float via            = 20.0f;
     float history_factor = 1.0f;   ///< βάρος του GridCell::history_cost
 
     /// Layer direction bias (2-layer Manhattan στυλ): σε layer με προτιμώμενη
     /// κατεύθυνση, η ορθογώνια κίνηση κόντρα σε αυτήν κοστίζει ortho · wrong_way,
     /// και η διαγώνια (μισή "σωστή", μισή "λάθος") diag · (1 + wrong_way) / 2.
     /// wrong_way = 1 ή preferred = Any → καμία προτίμηση.
-    float wrong_way = 1.5f;
+    float wrong_way = 1.25f;
     std::array<Direction, LayerMask::kMaxLayers> preferred{};  ///< ανά layer· προεπιλογή Any
     bool  allow_diagonal = true;
 
@@ -134,7 +142,7 @@ private:
     void  heap_push(HeapNode n) noexcept;
     HeapNode heap_pop() noexcept;
 
-    [[nodiscard]] float heuristic(std::int32_t x, std::int32_t y) const noexcept;
+    [[nodiscard]] float heuristic(std::int32_t x, std::int32_t y, std::size_t z) const noexcept;
     [[nodiscard]] bool  is_target(CellIndex c) const noexcept {
         return target_mark_[c.index()] == target_token_;
     }
@@ -144,8 +152,8 @@ private:
     }
     /// (x, y) = συντεταγμένες του `to`, γνωστές από την κίνηση: έτσι το inner
     /// loop δεν κάνει διαιρέσεις (Grid3D::pos) για το heuristic.
-    void relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y, float base,
-               float mult = 1.0f) noexcept;
+    void relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y, std::size_t z,
+               float base, float mult = 1.0f) noexcept;
 
     const Grid3D&                  grid_;
     SearchCosts                    costs_;
@@ -160,7 +168,14 @@ private:
 
     // Bounding box των targets της τρέχουσας αναζήτησης και κόστη του heuristic.
     std::int32_t tx0_ = 0, ty0_ = 0, tx1_ = 0, ty1_ = 0;
-    float        h_ortho_ = 1.0f, h_diag_ = 1.41421356f;
+    float        h_ortho_ = 1.0f, h_diag_ = 1.41421356f, h_via_ = 0.0f;
+    struct LayerHeuristic {  ///< targets ενός layer και τα κόστη κίνησης του layer
+        bool         any = false;
+        std::int32_t x0 = std::numeric_limits<std::int32_t>::max(), y0 = x0;
+        std::int32_t x1 = std::numeric_limits<std::int32_t>::min(), y1 = x1;
+        float        h = 1.0f, v = 1.0f, d = 1.41421356f;
+    };
+    std::array<LayerHeuristic, LayerMask::kMaxLayers> lh_{};
 };
 
 }  // namespace pcb::router
