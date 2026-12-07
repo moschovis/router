@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PCB_SANITIZE "Build with ASan/UBSan (spec §5)" OFF)
 
+set(PCB_WARNINGS -Wall -Wextra -Wpedantic -Wconversion)
+
 add_library(pcb_core
   src/dsn/dsn_lexer.cpp
   src/dsn/dsn_parser.cpp
@@ -14,16 +16,35 @@ add_library(pcb_core
   src/grid/grid_builder.cpp
 )
 target_include_directories(pcb_core PUBLIC src)
-target_compile_options(pcb_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+target_compile_options(pcb_core PRIVATE ${PCB_WARNINGS})
 if(PCB_SANITIZE)
   target_compile_options(pcb_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(pcb_core PUBLIC -fsanitize=address,undefined)
 endif()
 
+# Router core: A* + PathFinder (negotiated congestion).
+add_library(router_core
+  src/router/astar.cpp
+  src/router/pathfinder.cpp
+)
+target_link_libraries(router_core PUBLIC pcb_core)
+target_compile_options(router_core PRIVATE ${PCB_WARNINGS})
+
 enable_testing()
-foreach(t model_compile_check dsn_parser_test grid_test)
+
+add_executable(model_compile_check src/model/model_compile_check.cpp)
+target_link_libraries(model_compile_check PRIVATE pcb_core)
+target_compile_options(model_compile_check PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME model_compile_check COMMAND model_compile_check)
+
+foreach(t dsn_parser_test grid_test)
   add_executable(${t} tests/${t}.cpp)
   target_link_libraries(${t} PRIVATE pcb_core)
   target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+add_executable(router_test tests/router_test.cpp)
+target_link_libraries(router_test PRIVATE router_core)
+target_compile_options(router_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME router_test COMMAND router_test)
