@@ -8,7 +8,8 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 1     | LTspice `.asc` lexer, parser, netlist   | `src/spice/`       | done   |
 | 2A    | Lab/Fab design rules, THT footprint DB  | `src/footprint/`   | done   |
 | 2B    | Component mapper and review lock        | `src/footprint/`   | done   |
-| 3     | Auto-placer                             | planned            |        |
+| 3A    | Placer types, board sizer, legal grid placement | `src/placer/` | done |
+| 3B    | Placement optimiser                     | planned            |        |
 | 4     | Jumpers and copper pour                 | planned            |        |
 | 5     | Dear ImGui GUI                          | planned            |        |
 
