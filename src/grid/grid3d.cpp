@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file grid3d.cpp
+// @brief Grid3D construction / flat-index arithmetic and the SearchState
+//        epoch reset (see grid3d.hpp for the memory layout).
 #include "grid/grid3d.hpp"
 
 #include <algorithm>
@@ -44,6 +48,7 @@ void Grid3D::reset_costs() noexcept {
     }
 }
 
+// O(1) epoch reset: bump the token so every stored entry becomes stale.
 void SearchState::begin_search() noexcept {
     if (++token_ == 0) {
         // Wrap: σπάνιο (κάθε 2³²-1 αναζητήσεις). Πλήρες καθάρισμα και ξεκίνημα από 1,

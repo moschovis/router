@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file design_rules.cpp
+// @brief Preset values and clearance helpers (see design_rules.hpp).
 #include "footprint/design_rules.hpp"
 
 namespace pcb::footprint {
@@ -12,6 +15,8 @@ DesignRules DesignRules::for_preset(RulePreset p) noexcept {
     r.preset = p;
     switch (p) {
         case RulePreset::LabDIY:
+            // Toner transfer / UV film + hand drilling: wide tracks survive
+            // over-etching, 1.8 mm pads leave copper around a wandering drill.
             r.track_width         = mm(0.80);
             r.clearance           = mm(0.40);
             r.via_diameter        = mm(1.60);
@@ -23,6 +28,7 @@ DesignRules DesignRules::for_preset(RulePreset p) noexcept {
             r.thermal_gap         = mm(0.50);
             break;
         case RulePreset::FabHouse:
+            // Typical low-cost 2-layer fab capability, with some margin.
             r.track_width         = mm(0.25);
             r.clearance           = mm(0.20);
             r.via_diameter        = mm(0.80);
@@ -42,6 +48,8 @@ Coord DesignRules::min_trace_to_trace_center_nm() const noexcept {
     return track_width + clearance;
 }
 
+// Rounding (pad_d + w) / 2 up once, instead of each half separately, gives
+// the tightest distance that is still never too small.
 Coord DesignRules::min_trace_to_pad_center_nm(Coord pad_d) const noexcept {
     return clearance + ceil_div(pad_d + track_width, 2);
 }

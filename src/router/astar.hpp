@@ -1,58 +1,81 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// A* πάνω στο 3D routing grid.
+// @file astar.hpp
+// @brief A* shortest-path search on the 3-D routing grid, with the
+//        negotiated-congestion cost function of PathFinder.
 //
-// ─── Κινήσεις ────────────────────────────────────────────────────────────────
-//   ορθογώνιες (±x, ±y) στο ίδιο layer       κόστος ortho  (1)
-//   διαγώνιες στο ίδιο layer                 κόστος diag   (√2)
-//     χωρίς corner cutting: και οι δύο ορθογώνιοι γείτονες πρέπει να είναι
-//     περάσιμοι για το net.
-//   via (±z) στο ίδιο (x, y)                 κόστος via    (20)
-//     επιτρέπεται μόνο αν κανένα από τα δύο κελιά δεν είναι ViaForbidden, εκτός
-//     αν είναι κελιά through-hole pin του ίδιου net (η οπή είναι ήδη via).
+// Problem solved
+//   Connect one more pin of a net to the net's existing copper tree at
+//   minimum cost, where cost encodes wire length, vias, layer direction
+//   preference and congestion with other nets.
 //
-// Direction bias (SearchCosts::wrong_way, preferred): σε layer με προτιμώμενη
-// κατεύθυνση (F.Cu οριζόντια, B.Cu κάθετη στα boards του DSN parser), η κίνηση
-// κόντρα σε αυτήν κοστίζει ×wrong_way (1.25) και η διαγώνια ×(1 + wrong_way)/2.
+// Units & conventions
+//   Grid cells (see grid3d.hpp); costs are dimensionless floats in units of
+//   one orthogonal grid step (0.1 mm by default).
 //
-// Κόστος εισόδου σε κελί n (PathFinder, McMurchie & Ebeling 1995):
+// ─── Moves and turn/via penalties ────────────────────────────────────────────
+//   orthogonal (±x, ±y) on the same layer    cost ortho  (1)
+//   diagonal on the same layer               cost diag   (√2)
+//     no corner cutting: both orthogonal neighbours must be passable for the net.
+//   via (±z) at the same (x, y)              cost via    (20)
+//     allowed only if neither cell is ViaForbidden, unless both are
+//     through-hole pin cells of the same net (the hole already is a via).
+// There is no explicit per-turn penalty: bends are shaped indirectly by the
+// direction bias below (wrong-way runs are expensive) and by diagonal moves,
+// which let a route change direction in 45° steps (a corner cut by one
+// diagonal costs √2 instead of 2 orthogonal steps).
+//
+// Direction bias (SearchCosts::wrong_way, preferred): on a layer with a
+// preferred direction (F.Cu horizontal, B.Cu vertical on boards from the DSN
+// parser), moving against it costs ×wrong_way (1.25) and a diagonal
+// ×(1 + wrong_way)/2. Together with the via cost this yields the classic
+// 2-layer Manhattan style and keeps the via count low.
+//
+// Cost of entering cell n (PathFinder, McMurchie & Ebeling 1995):
 //     (base_move + history_factor · history(n)) · (1 + present(n))
-// με present(n) = present_factor · track_halo(n) (clearance halo της Occupancy),
-// υπολογισμένο κατά την επέκταση. Ένα via πληρώνει επιπλέον
+// with present(n) = present_factor · track_halo(n) (Occupancy's clearance
+// halo), computed during expansion. A via additionally pays
 //     · (1 + present_factor · (via_halo(from) + via_halo(to)))
-// ώστε να αποφεύγει τα κελιά όπου via θα παραβίαζε clearance άλλου net.
+// so it avoids cells where a via would violate another net's clearance.
+//   * history(n) grows every iteration n stays congested: a long-term memory
+//     that makes contested cells progressively more expensive;
+//   * present(n) reflects current sharing and grows with present_factor each
+//     iteration, forcing nets to negotiate who keeps a resource.
 //
 // ─── Heuristic ───────────────────────────────────────────────────────────────
-// Layer-aware: από κόμβο στο layer z η διαδρομή είτε μένει στο z (και καταλήγει
-// σε target του z), είτε κάνει ≥ 1 via. Άρα
-//     h = min( P_z(απόσταση ως τα targets του z),  via + P_min(απόσταση ως όλα) )
-// όπου P_z = ακριβές κόστος χωρίς εμπόδια με τα κόστη (και το bias) του z, και
-// P_min με τα φθηνότερα κόστη κίνησης οποιουδήποτε layer. Κάθε όρος είναι
-// consistent (υποπροσθετικό κάτω φράγμα, πολλαπλασιαστές ≥ 1) και ένα via
-// κοστίζει ≥ via, άρα και το min. Χωρίς τον όρο του via, ένα SMD target στο
-// F.Cu "φαινόταν" εξίσου κοντά από το B.Cu και το A* πλημμύριζε και τα δύο
-// layers πριν βρει τη διαδρομή.
+// Layer-aware: from a node on layer z the path either stays on z (and ends at
+// a target on z) or takes ≥ 1 via. So
+//     h = min( P_z(distance to z's targets),  via + P_min(distance to all) )
+// where P_z = exact obstacle-free cost with z's move costs (and bias), and
+// P_min uses the cheapest move costs of any layer. Each term is consistent
+// (a sub-additive lower bound, multipliers ≥ 1) and a via costs ≥ via, so the
+// min is too. Without the via term an SMD target on F.Cu "looked" equally
+// close from B.Cu and A* flooded both layers before finding the path.
 //
-// Pin escape: μέσα σε r κελιά από τα pins το bias δεν ισχύει. Για τα targets ο
-// όρος παραμονής το λαμβάνει υπόψη ακριβώς: P_z((g − r)⁺) + P_min(min(g, r)).
-// Ζώνες γύρω από pins-πηγές που η διαδρομή θα ξαναπεράσει δεν λαμβάνονται υπόψη:
-// το heuristic μπορεί εκεί να υπερεκτιμά κατά ≤ (wrong_way − 1) · ortho · 2r ανά
-// ζώνη, δηλ. η διαδρομή είναι το πολύ τόσο ακριβότερη από τη βέλτιστη.
+// Pin escape: within r cells of the pins the bias does not apply. For targets
+// the stay-on-layer term accounts for it exactly: P_z((g − r)⁺) + P_min(min(g, r)).
+// Zones around source pins that the path will cross again are not accounted
+// for: there the heuristic may overestimate by ≤ (wrong_way − 1) · ortho · 2r
+// per zone, i.e. the path is at most that much more expensive than optimal.
 //
-// ─── Reset ανάμεσα σε αναζητήσεις / nets: O(1) ──────────────────────────────
-// Κανένα πέρασμα σε όλο το grid: visited/g/parent με epoch token
-// (SearchState::begin_search = ++token), targets με δικό τους token, heap με
-// clear() που κρατά τη χωρητικότητα, present cost υπολογισμένο από το halo.
+// ─── Reset between searches / nets: O(1) ─────────────────────────────────────
+// No pass over the whole grid: visited/g/parent use an epoch token
+// (SearchState::begin_search = ++token), targets have their own token, the
+// heap's clear() keeps its capacity, present cost is derived from the halo.
 //
-// ─── Μνήμη ───────────────────────────────────────────────────────────────────
-// g/parent/visited ζουν στο grid::SearchState (O(1) reset με token). Τα targets
-// μαρκάρονται με τον ίδιο μηχανισμό (δικό τους token). Το binary heap είναι
-// ένα flat std::vector του οποίου η χωρητικότητα διατηρείται ανάμεσα στις
-// αναζητήσεις: σε steady state το search loop δεν κάνει καμία δέσμευση μνήμης.
+// ─── Memory ──────────────────────────────────────────────────────────────────
+// g/parent/visited live in grid::SearchState (O(1) token reset). Targets are
+// marked with the same mechanism (own token). The binary heap is a flat
+// std::vector whose capacity is kept between searches: in steady state the
+// search loop performs no allocation. Each search is O(E log E) for E
+// expanded cells.
 //
-// Multi-source: όλες οι πηγές μπαίνουν με g = 0, οπότε η αναζήτηση βρίσκει τη
-// φθηνότερη σύνδεση από οποιοδήποτε κελί του ήδη δρομολογημένου δέντρου προς
-// το πλησιέστερο target (Steiner-like επέκταση για nets με > 2 pins).
+// Multi-source: all sources enter with g = 0, so the search finds the cheapest
+// connection from any cell of the already-routed tree to the nearest target
+// (Steiner-like growth for nets with > 2 pins).
+//
+// Callers / dependencies
+//   router/pathfinder. Depends on grid3d, model/board.
 #pragma once
 
 #include "grid/grid3d.hpp"
@@ -71,27 +94,28 @@ namespace pcb::router {
 using grid::CellIndex;
 using grid::Grid3D;
 
+/// @brief Tunable move costs of the A* search (see file header).
 struct SearchCosts {
-    float ortho          = 1.0f;
-    float diag           = 1.41421356f;
-    /// Base κόστος via σε βήματα track: 20 → ένα via αξίζει μόνο αν γλιτώνει
-    /// > 2 mm επίπεδης διαδρομής (grid 0.1 mm), ή > 8 mm κόντρα στο bias του layer.
+    float ortho          = 1.0f;        ///< orthogonal step
+    float diag           = 1.41421356f; ///< diagonal step (√2)
+    /// Base via cost in track steps: 20 -> a via only pays off if it saves
+    /// > 2 mm of planar route (0.1 mm grid), or > 8 mm against the layer bias.
     float via            = 20.0f;
-    float history_factor = 1.0f;   ///< βάρος του GridCell::history_cost
+    float history_factor = 1.0f;   ///< weight of GridCell::history_cost
 
-    /// Layer direction bias (2-layer Manhattan στυλ): σε layer με προτιμώμενη
-    /// κατεύθυνση, η ορθογώνια κίνηση κόντρα σε αυτήν κοστίζει ortho · wrong_way,
-    /// και η διαγώνια (μισή "σωστή", μισή "λάθος") diag · (1 + wrong_way) / 2.
-    /// wrong_way = 1 ή preferred = Any → καμία προτίμηση.
+    /// Layer direction bias (2-layer Manhattan style): on a layer with a
+    /// preferred direction an orthogonal move against it costs ortho · wrong_way,
+    /// and a diagonal (half "right", half "wrong") diag · (1 + wrong_way) / 2.
+    /// wrong_way = 1 or preferred = Any -> no preference.
     float wrong_way = 1.25f;
-    std::array<Direction, LayerMask::kMaxLayers> preferred{};  ///< ανά layer· προεπιλογή Any
-    /// Pin escape: σε απόσταση Manhattan ≤ escape_radius κελιών από pin του net
-    /// (AStar::set_terminals) δεν εφαρμόζεται το bias, ώστε η έξοδος από το pad
-    /// να μην πληρώνει ποινή ή να σπρώχνεται σε via. 0 = απενεργοποιημένο.
+    std::array<Direction, LayerMask::kMaxLayers> preferred{};  ///< per layer; default Any
+    /// Pin escape: within Manhattan distance ≤ escape_radius cells of a pin of
+    /// the net (AStar::set_terminals) the bias is not applied, so leaving a pad
+    /// is not penalised or pushed into a via. 0 = disabled.
     std::int32_t escape_radius = 4;
-    bool  allow_diagonal = true;
+    bool  allow_diagonal = true;   ///< enable 45° moves
 
-    /// Κόστη κινήσεων στο layer z: οριζόντια, κάθετη, διαγώνια.
+    /// @brief Move costs on layer z: horizontal, vertical, diagonal.
     struct Moves { float h, v, d; };
     [[nodiscard]] Moves moves(std::size_t z) const noexcept {
         const Direction pref = z < preferred.size() ? preferred[z] : Direction::Any;
@@ -100,7 +124,7 @@ struct SearchCosts {
         return pref == Direction::Horizontal ? Moves{ortho, ortho * wrong_way, d}
                                              : Moves{ortho * wrong_way, ortho, d};
     }
-    /// Παίρνει τις προτιμώμενες κατευθύνσεις από τα layers του board.
+    /// @brief Copies the preferred directions from the board's layers.
     void set_preferred(const Board& b) noexcept {
         preferred.fill(Direction::Any);
         for (const Layer& l : b.layers())
@@ -108,14 +132,17 @@ struct SearchCosts {
     }
 };
 
+/// @brief Reusable A* searcher bound to one grid. Not thread-safe; use one
+///        instance per thread. Memory O(cells) for state, targets and escape marks.
 class AStar {
 public:
+    /// @param grid Routing grid (must outlive the searcher). @param costs Move costs.
     explicit AStar(const Grid3D& grid, SearchCosts costs = {});
 
-    /// Congestion από την Occupancy: present cost κελιού = present_factor ·
-    /// track_halo[κελί], υπολογισμένο τη στιγμή της επέκτασης. Έτσι η αλλαγή
-    /// του present_factor ανάμεσα σε iterations είναι O(1), χωρίς πέρασμα σε
-    /// όλο το grid. Κενό track_halo → χρησιμοποιείται το GridCell::present_cost.
+    /// @brief Congestion from Occupancy: a cell's present cost = present_factor ·
+    ///        track_halo[cell], computed at expansion time. Changing
+    ///        present_factor between iterations is therefore O(1), with no pass
+    ///        over the grid. Empty track_halo -> GridCell::present_cost is used.
     void set_congestion(std::span<const std::uint16_t> track_halo, std::span<const std::uint16_t> via_halo,
                         float present_factor) noexcept {
         track_halo_ = track_halo;
@@ -123,32 +150,37 @@ public:
         present_factor_ = present_factor;
     }
 
-    /// Pins του net που δρομολογείται (πηγές και targets): γύρω τους ζώνη pin
-    /// escape χωρίς direction bias. O(pins · r²), μία φορά ανά net· κανένα
-    /// πέρασμα στο grid (token). clear_terminals() = καμία ζώνη.
+    /// @brief Pins of the net being routed (sources and targets): around them a
+    ///        pin-escape zone without direction bias. O(pins · r²), once per
+    ///        net; no grid pass (token). clear_terminals() = no zones.
     void set_terminals(std::span<const CellIndex> pins) noexcept;
     void clear_terminals() noexcept { escape_active_ = false; }
 
     [[nodiscard]] const SearchCosts& costs() const noexcept { return costs_; }
     void set_costs(const SearchCosts& c) noexcept { costs_ = c; }
 
-    /// Αναζήτηση από οποιαδήποτε πηγή προς οποιοδήποτε target για το `net`.
-    /// Επιστρέφει το target που βρέθηκε (invalid() αν δεν υπάρχει διαδρομή) και
-    /// γράφει στο `path` τη διαδρομή πηγή → target (το `path` καθαρίζεται πρώτα,
-    /// η χωρητικότητά του επαναχρησιμοποιείται).
+    /// @brief Searches from any source to any target for `net`.
+    /// @param net     Net being routed (passability and ownership).
+    /// @param sources Start cells (g = 0), e.g. the net's existing tree.
+    /// @param targets Goal cells; the nearest reachable one ends the search.
+    /// @param path    Output source -> target (cleared first; capacity reused).
+    /// @return The target reached, or invalid() if there is no path.
+    /// @note O(E log E) for E expanded cells; O(1) setup (epoch tokens).
     CellIndex search(NetId net, std::span<const CellIndex> sources,
                      std::span<const CellIndex> targets, std::vector<CellIndex>& path);
 
-    /// Κελιά που επεκτάθηκαν στην τελευταία αναζήτηση (για στατιστικά/tests).
+    /// @return Cells expanded by the last search (statistics/tests).
     [[nodiscard]] std::size_t last_expanded() const noexcept { return expanded_; }
 
-    /// Χωρητικότητα του heap: σταθερή μετά το warm-up (έλεγχος zero-allocation).
+    /// @return Heap capacity: constant after warm-up (zero-allocation check).
     [[nodiscard]] std::size_t heap_capacity() const noexcept { return heap_.capacity(); }
 
-    /// Κόστος εισόδου στο κελί `to` με κίνηση βασικού κόστους `base`.
+    /// @brief Cost of entering cell `to` with a move of base cost `base`:
+    ///        (base + history_factor·history) · (1 + present).
     [[nodiscard]] float step_cost(CellIndex to, float base) const noexcept;
 
 private:
+    /// Binary-heap entry, ordered by f = g + h.
     struct HeapNode {
         float     f;
         float     g;
@@ -166,8 +198,9 @@ private:
         if (via_halo_.empty()) return 1.0f;
         return 1.0f + present_factor_ * static_cast<float>(via_halo_[a.index()] + via_halo_[b.index()]);
     }
-    /// (x, y) = συντεταγμένες του `to`, γνωστές από την κίνηση: έτσι το inner
-    /// loop δεν κάνει διαιρέσεις (Grid3D::pos) για το heuristic.
+    /// @brief Relaxes edge from -> to. (x, y) are the coordinates of `to`,
+    ///        already known from the move, so the inner loop does no divisions
+    ///        (Grid3D::pos) for the heuristic.
     void relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y, std::size_t z,
                float base, float mult = 1.0f) noexcept;
 
@@ -182,10 +215,10 @@ private:
     float                          present_factor_ = 0.0f;
     std::size_t                    expanded_ = 0;
 
-    // Bounding box των targets της τρέχουσας αναζήτησης και κόστη του heuristic.
+    // Bounding box of the current search's targets, and heuristic costs.
     std::int32_t tx0_ = 0, ty0_ = 0, tx1_ = 0, ty1_ = 0;
     float        h_ortho_ = 1.0f, h_diag_ = 1.41421356f, h_via_ = 0.0f;
-    struct LayerHeuristic {  ///< targets ενός layer και τα κόστη κίνησης του layer
+    struct LayerHeuristic {  ///< one layer's targets and that layer's move costs
         bool         any = false;
         std::int32_t x0 = std::numeric_limits<std::int32_t>::max(), y0 = x0;
         std::int32_t x1 = std::numeric_limits<std::int32_t>::min(), y1 = x1;
@@ -193,11 +226,11 @@ private:
     };
     std::array<LayerHeuristic, LayerMask::kMaxLayers> lh_{};
 
-    // Ζώνες pin escape: 2D mark (x, y) με token, όπως τα targets.
+    // Pin-escape zones: 2-D (x, y) marks with a token, like the targets.
     std::vector<std::uint32_t> escape_mark_;
     std::uint32_t              escape_token_ = 0;
     bool                       escape_active_ = false;
-    std::int32_t               h_escape_ = 0;  ///< ακτίνα που λαμβάνει υπόψη το heuristic
+    std::int32_t               h_escape_ = 0;  ///< radius the heuristic accounts for
 };
 
 }  // namespace pcb::router

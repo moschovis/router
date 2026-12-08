@@ -1,13 +1,29 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Board model: ό,τι διαβάζει ο DSN parser και χρησιμοποιεί ο router.
-// Όλες οι συντεταγμένες σε nm (βλ. types.hpp).
+// @file board.hpp
+// @brief The physical board model: outline, copper layers, pads, nets and
+//        design rules — everything the DSN parser reads and the router uses.
 //
-// Ιδιοκτησία δεδομένων: το Board κρατά layers, pads και nets σε συνεχόμενα
-// std::vector. Τα IDs είναι δείκτες σε αυτά. Η πρόσβαση γίνεται με const
-// reference ή std::span, οπότε δεν γίνονται αντιγραφές. Συμφωνία: τα vectors
-// θεωρούνται immutable μόλις τελειώσει το parse. Τα add_* υπάρχουν μόνο για
-// τον parser· νέο add_* ακυρώνει spans/references (όπως στο std::vector).
+// Problem solved
+//   A placed PCB reduced to what an autorouter needs: where every pad's copper
+//   is, on which layers, which pads must be connected (nets), and how far
+//   copper must stay from copper and from the board edge.
+//
+// Units & coordinate conventions
+//   * Integer nanometers throughout (see types.hpp); 100'000 nm = 0.1 mm.
+//   * Specctra DSN board space: y axis points UP; pad shapes are stored in
+//     absolute board coordinates (placement and rotation already applied).
+//
+// Data ownership
+//   The Board keeps layers, pads and nets in contiguous std::vectors; IDs are
+//   indices into them. Access is by const reference or std::span, so nothing
+//   is copied. Contract: the vectors are treated as immutable once parsing is
+//   done. The add_* functions exist for the parser only; a new add_*
+//   invalidates spans/references (just like std::vector).
+//
+// Callers / dependencies
+//   Built by dsn/dsn_parser; read by grid/grid_builder, router/*, export/*.
+//   Depends only on types.hpp and the standard library.
 #pragma once
 
 #include "types.hpp"
@@ -32,12 +48,15 @@ namespace pcb {
 // Layers
 // ---------------------------------------------------------------------------
 
-/// Προτιμώμενη κατεύθυνση ανά layer (spec §3.4: οριζόντια στο ένα, κάθετη στο άλλο).
+/// @brief Preferred routing direction of a layer (spec §3.4: horizontal on
+///        one layer, vertical on the other). The router penalises moves
+///        against it, which keeps the two layers orthogonal and reduces vias.
 enum class Direction : std::uint8_t { Any, Horizontal, Vertical };
 
+/// @brief One copper layer.
 struct Layer {
     LayerId     id{};
-    std::string name{};  ///< όπως στο DSN, π.χ. "F.Cu", "B.Cu"
+    std::string name{};  ///< as in the DSN, e.g. "F.Cu", "B.Cu"
     Direction   preferred = Direction::Any;
 };
 
@@ -45,8 +64,8 @@ struct Layer {
 // Pins / Pads
 // ---------------------------------------------------------------------------
 
-/// Λογική ταυτότητα ενός pin: component reference + όνομα pin, π.χ. "U1" / "3".
-/// Στο DSN τα nets αναφέρονται σε pins ως "U1-3".
+/// @brief Logical identity of a pin: component reference + pin name, e.g.
+///        "U1" / "3". DSN nets refer to pins as "U1-3".
 struct Pin {
     std::string component{};
     std::string name{};
@@ -54,10 +73,13 @@ struct Pin {
     friend bool operator==(const Pin&, const Pin&) = default;
 };
 
-/// Σχήμα pad σε απόλυτες συντεταγμένες board (η τοποθέτηση/περιστροφή του
-/// footprint εφαρμόζεται ήδη στον parser). v1: τετράγωνα/ορθογώνια και κύκλοι.
+/// @brief Pad copper shape in absolute board coordinates (footprint placement
+///        and rotation are already applied by the parser). v1 supports
+///        rectangles and circles; other DSN shapes are approximated by them.
 using PadShape = std::variant<Box, Disk>;
 
+/// @brief Bounding box of a pad shape.
+/// @param s Rectangle or circle. @return Its axis-aligned bounding box. O(1).
 [[nodiscard]] inline Box bbox(const PadShape& s) noexcept {
     return std::visit([](const auto& g) -> Box {
         if constexpr (std::is_same_v<std::decay_t<decltype(g)>, Box>) return g;
@@ -65,16 +87,17 @@ using PadShape = std::variant<Box, Disk>;
     }, s);
 }
 
-/// Φυσικό pad (χαλκός). Through-hole = υπάρχει σε περισσότερα από ένα layers.
-/// Το DSN του KiCad δεν γράφει τη διάμετρο οπής, άρα drill = 0 σημαίνει "άγνωστο".
+/// @brief A physical pad (copper). Through-hole = present on more than one
+///        layer. KiCad's DSN does not record the hole diameter, so drill == 0
+///        means "SMD or unknown".
 struct Pad {
-    PadId     id{};              ///< ορίζεται από το Board::add_pad
+    PadId     id{};              ///< assigned by Board::add_pad
     Pin       pin{};
-    Point     position{};        ///< κέντρο pad
+    Point     position{};        ///< pad centre (nm)
     PadShape  shape{};
     LayerMask layers{};
-    Coord     drill = 0;         ///< διάμετρος οπής, 0 = SMD ή άγνωστο
-    NetId     net{};             ///< invalid() αν το pad δεν ανήκει σε net
+    Coord     drill = 0;         ///< hole diameter, 0 = SMD or unknown
+    NetId     net{};             ///< invalid() if the pad belongs to no net
 
     [[nodiscard]] bool is_through_hole() const noexcept { return layers.count() > 1; }
     [[nodiscard]] bool on_layer(LayerId l) const noexcept { return layers.test(l); }
@@ -85,16 +108,22 @@ struct Pad {
 // Nets
 // ---------------------------------------------------------------------------
 
+/// @brief A net: a set of pads that must end up electrically connected.
+///        Only Board can change the pad list, which keeps it consistent with
+///        Pad::net.
 class Net {
 public:
     Net(NetId id, std::string name) : id_{id}, name_{std::move(name)} {}
 
+    /// @name Accessors (all O(1), no copies)
+    /// @{
     [[nodiscard]] NetId                  id() const noexcept { return id_; }
     [[nodiscard]] const std::string&     name() const noexcept { return name_; }
     [[nodiscard]] std::span<const PadId> pads() const noexcept { return pads_; }
     [[nodiscard]] std::size_t            pad_count() const noexcept { return pads_.size(); }
-    /// Net με λιγότερα από 2 pads δεν χρειάζεται δρομολόγηση.
+    /// A net with fewer than 2 pads needs no routing.
     [[nodiscard]] bool                   routable() const noexcept { return pads_.size() >= 2; }
+    /// @}
 
 private:
     friend class Board;  // μόνο το Board αλλάζει τη λίστα pads, για να μένει συνεπής με Pad::net
@@ -104,15 +133,17 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Κανόνες σχεδίασης (spec §3.3). v1: ένα σετ για όλο το board.
+// Design rules (spec §3.3). v1: one rule set for the whole board.
 // ---------------------------------------------------------------------------
 
+/// @brief Router-level design rules (nm). The LTspice-to-PCB pipeline fills
+///        this from footprint::DesignRules::to_board_rules() (Lab/Fab presets).
 struct DesignRules {
     Coord track_width    = mm(0.25);
-    Coord clearance      = mm(0.20);  ///< track–track και track–pad
+    Coord clearance      = mm(0.20);  ///< track–track and track–pad
     Coord via_diameter   = mm(0.6);
     Coord via_drill      = mm(0.3);
-    Coord edge_clearance = mm(0.5);   ///< χαλκός (track/via) ↔ περίγραμμα board (edge cuts)
+    Coord edge_clearance = mm(0.5);   ///< copper (track/via) <-> board outline (edge cuts)
     Coord grid_step      = mm(0.1);
 
     friend bool operator==(const DesignRules&, const DesignRules&) = default;
@@ -122,23 +153,28 @@ struct DesignRules {
 // Board
 // ---------------------------------------------------------------------------
 
+/// @brief The board: outline + rules + layers/nets/pads with O(1) ID access
+///        and O(1) average name lookup (transparent hashing, no temporary
+///        std::string per lookup).
 class Board {
 public:
     Board() = default;
+    /// @param outline Bounding rectangle of the board. @param rules Design rules.
     explicit Board(Box outline, DesignRules rules = {}) : outline_{outline}, rules_{rules} {}
 
-    // -- Διαστάσεις και κανόνες ---------------------------------------------
-    /// Bounding box του περιγράμματος (ορίζει και την έκταση του grid).
+    // -- Dimensions and rules ----------------------------------------------
+    /// @return Bounding box of the outline (also defines the grid extent).
     [[nodiscard]] const Box&         outline() const noexcept { return outline_; }
-    /// Το περίγραμμα ως πολύγωνο (κορυφές χωρίς επανάληψη της πρώτης). Κενό =
-    /// ορθογώνιο ίσο με το outline().
+    /// @return The outline as a polygon (vertices, first not repeated). Empty =
+    ///         a rectangle equal to outline().
     [[nodiscard]] std::span<const Point> outline_polygon() const noexcept { return outline_poly_; }
     [[nodiscard]] Coord              width() const noexcept { return outline_.width(); }
     [[nodiscard]] Coord              height() const noexcept { return outline_.height(); }
-    /// Ορθογώνιο περίγραμμα (καθαρίζει τυχόν πολύγωνο).
+    /// @brief Sets a rectangular outline (clears any polygon).
     void set_outline(const Box& b) noexcept { outline_ = b; outline_poly_.clear(); }
-    /// Πολυγωνικό περίγραμμα (≥ 3 κορυφές)· το outline() γίνεται το bbox του.
-    /// Η τελευταία κορυφή αφαιρείται αν ισούται με την πρώτη (κλειστό path του DSN).
+    /// @brief Sets a polygonal outline (≥ 3 vertices); outline() becomes its bbox.
+    ///        The last vertex is dropped if it equals the first (closed DSN path).
+    /// @throws std::invalid_argument with fewer than 3 distinct vertices.
     void set_outline_polygon(std::vector<Point> pts) {
         if (pts.size() >= 2 && pts.front() == pts.back()) pts.pop_back();
         if (pts.size() < 3) throw std::invalid_argument("pcb::Board: outline polygon needs >= 3 vertices");
@@ -151,7 +187,7 @@ public:
     [[nodiscard]] const DesignRules& rules() const noexcept { return rules_; }
     [[nodiscard]] DesignRules&       rules() noexcept { return rules_; }
 
-    // -- Ranges (χωρίς αντιγραφές) -------------------------------------------
+    // -- Ranges (no copies) -------------------------------------------------
     [[nodiscard]] std::span<const Layer> layers() const noexcept { return layers_; }
     [[nodiscard]] std::span<const Net>   nets() const noexcept { return nets_; }
     [[nodiscard]] std::span<const Pad>   pads() const noexcept { return pads_; }
@@ -160,34 +196,37 @@ public:
     [[nodiscard]] std::size_t net_count() const noexcept { return nets_.size(); }
     [[nodiscard]] std::size_t pad_count() const noexcept { return pads_.size(); }
 
-    // -- Πρόσβαση με ID (O(1), assert σε debug) ------------------------------
+    // -- Access by ID (O(1), asserted in debug) -----------------------------
     [[nodiscard]] const Layer& layer(LayerId id) const noexcept { return at(layers_, id); }
     [[nodiscard]] const Net&   net(NetId id) const noexcept { return at(nets_, id); }
     [[nodiscard]] const Pad&   pad(PadId id) const noexcept { return at(pads_, id); }
 
-    // -- Αναζήτηση με όνομα (O(1) μέσος όρος, χωρίς προσωρινά std::string) ----
+    // -- Lookup by name (O(1) average, no temporary std::string) -------------
     [[nodiscard]] std::optional<LayerId> find_layer(std::string_view name) const {
         return lookup(layer_by_name_, name);
     }
     [[nodiscard]] std::optional<NetId> find_net(std::string_view name) const {
         return lookup(net_by_name_, name);
     }
-    /// Βρίσκει pad από pin, π.χ. find_pad("U1", "3").
+    /// @brief Finds a pad by pin, e.g. find_pad("U1", "3"). O(1) average.
     [[nodiscard]] std::optional<PadId> find_pad(std::string_view component,
                                                 std::string_view pin) const {
         return lookup(pad_by_pin_, pin_key(component, pin));
     }
-    /// Βρίσκει pad από το κλειδί όπως γράφεται στο DSN, π.χ. "U1-3".
+    /// @brief Finds a pad by its DSN key, e.g. "U1-3". O(1) average.
     [[nodiscard]] std::optional<PadId> find_pin(std::string_view key) const {
         return lookup(pad_by_pin_, key);
     }
 
-    /// Τα pads ενός net ως objects (lazy view, χωρίς αντιγραφή).
+    /// @return The pads of a net as objects (lazy view, no copy).
     [[nodiscard]] auto pads_of(NetId id) const {
         return PadRange{this, net(id).pads()};
     }
 
-    // -- Κατασκευή (χρησιμοποιείται από τον DSN parser) ------------------------
+    // -- Construction (used by the DSN parser) -------------------------------
+    /// @brief Adds a copper layer. @param name Unique layer name ("F.Cu").
+    /// @param preferred Preferred routing direction. @return Its ID.
+    /// @throws std::length_error beyond 32 layers, std::invalid_argument on duplicates.
     LayerId add_layer(std::string name, Direction preferred = Direction::Any) {
         if (layers_.size() >= LayerMask::kMaxLayers)
             throw std::length_error("pcb::Board: too many layers");
@@ -197,6 +236,8 @@ public:
         return id;
     }
 
+    /// @brief Adds a net. @param name Unique net name. @return Its ID.
+    /// @throws std::invalid_argument on duplicate names.
     NetId add_net(std::string name) {
         const auto id = NetId::from_index(nets_.size());
         insert_unique(net_by_name_, name, id, "net");
@@ -204,8 +245,10 @@ public:
         return id;
     }
 
-    /// Προσθέτει pad. Αν pad.net είναι έγκυρο, το pad μπαίνει και στο net.
-    /// Το pad.id αγνοείται και ορίζεται από το Board.
+    /// @brief Adds a pad. If pad.net is valid the pad also joins that net.
+    ///        pad.id is ignored and assigned by the Board.
+    /// @param pad The pad. @return Its new ID.
+    /// @throws std::invalid_argument if the pin key ("REF-PIN") already exists.
     PadId add_pad(Pad pad) {
         const auto id = PadId::from_index(pads_.size());
         pad.id = id;
@@ -216,7 +259,9 @@ public:
         return id;
     }
 
-    /// Βάζει ένα pad σε net (το βγάζει από το προηγούμενο, αν υπήρχε).
+    /// @brief Moves a pad into a net (removing it from its previous net).
+    /// @param pad_id Pad. @param net_id Destination net.
+    /// @note O(k) in the size of the previous net (std::erase).
     void assign(PadId pad_id, NetId net_id) {
         Pad& p = at(pads_, pad_id);
         if (p.net == net_id) return;
@@ -225,6 +270,7 @@ public:
         p.net = net_id;
     }
 
+    /// @brief Pre-allocates storage for the expected net and pad counts.
     void reserve(std::size_t nets, std::size_t pads) {
         nets_.reserve(nets);
         net_by_name_.reserve(nets);
@@ -232,7 +278,9 @@ public:
         pad_by_pin_.reserve(pads);
     }
 
-    // -- Range adaptor για pads_of() ------------------------------------------
+    // -- Range adaptor for pads_of() ------------------------------------------
+    /// @brief Lazy forward range that maps a span of PadIds to `const Pad&`
+    ///        without materialising a vector.
     class PadRange {
     public:
         class iterator {
@@ -297,7 +345,7 @@ private:
                                         std::string{key} + "'");
     }
 
-    /// "U1" + "3" -> "U1-3" (ίδια μορφή με τα nets του DSN).
+    /// "U1" + "3" -> "U1-3" (same form as DSN nets).
     static std::string pin_key(std::string_view component, std::string_view pin) {
         std::string k;
         k.reserve(component.size() + 1 + pin.size());

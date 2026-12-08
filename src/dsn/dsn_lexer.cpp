@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file dsn_lexer.cpp
+// @brief Implementation of the zero-allocation Specctra DSN/SES tokenizer
+//        (see dsn_lexer.hpp for the token rules). Single forward pass, O(N).
 #include "dsn/dsn_lexer.hpp"
 
 namespace pcb::dsn {
@@ -34,6 +38,9 @@ void Lexer::fail(const Token& at, const std::string& msg) const {
     throw DsnError(msg, pos(at.offset));
 }
 
+/// @brief Skips whitespace and whole-line '#' comments. A '#' only starts a
+///        comment when nothing but blanks precede it on its line, so net
+///        names such as "RST#" survive.
 void Lexer::skip_space_and_comments() noexcept {
     for (;;) {
         while (i_ < text_.size() && is_space(text_[i_])) ++i_;
@@ -46,6 +53,7 @@ void Lexer::skip_space_and_comments() noexcept {
     }
 }
 
+/// @brief Scans one raw token at i_ (no look-ahead bookkeeping).
 Token Lexer::scan() {
     skip_space_and_comments();
     if (i_ >= text_.size()) return {TokenKind::End, {}, text_.size()};
@@ -79,6 +87,9 @@ Token Lexer::scan() {
 }
 
 Token Lexer::next() {
+    // `(string_quote X)` is detected here, one token early: once we see the
+    // atom "string_quote" right after '(', the NEXT scan must read X verbatim,
+    // even if X is a character that would otherwise end an atom (e.g. '"').
     Token t;
     if (have_peek_) {
         have_peek_ = false;

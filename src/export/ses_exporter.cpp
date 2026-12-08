@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file ses_exporter.cpp
+// @brief Route simplification and Specctra Session writer (see ses_exporter.hpp).
 #include "export/ses_exporter.hpp"
 
 #include <algorithm>
@@ -13,17 +16,18 @@ using grid::GridPos;
 
 namespace {
 
-/// (resolution um 10): μία μονάδα SES = 0.1 µm = 100 nm.
+/// (resolution um 10): one SES unit = 0.1 µm = 100 nm.
 constexpr Coord kNmPerUnit = 100;
 
-/// nm → μονάδες SES, στρογγύλευση στο πλησιέστερο (μισό → πάνω), σωστά και για αρνητικά.
+/// @brief nm -> SES units, rounded to nearest (half -> up), correct for negatives.
 Wide to_units(Coord v) noexcept { return floor_div(2 * v + kNmPerUnit, 2 * kNmPerUnit); }
 
+/// @return Euclidean length of a segment in nm.
 double seg_len(Point a, Point b) noexcept {
     return std::hypot(static_cast<double>(a.x - b.x), static_cast<double>(a.y - b.y));
 }
 
-/// Αλλαγή layer μέσα σε through-hole pin του ίδιου net: η οπή κάνει τη σύνδεση.
+/// @brief Layer change inside a through-hole pin of the same net: the hole connects.
 bool through_pin(const grid::Grid3D& g, CellIndex a, CellIndex b, NetId net) noexcept {
     const auto& ca = g.at(a);
     const auto& cb = g.at(b);
@@ -33,7 +37,7 @@ bool through_pin(const grid::Grid3D& g, CellIndex a, CellIndex b, NetId net) noe
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Απλοποίηση
+// Simplification
 // ---------------------------------------------------------------------------
 
 NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& route) {
@@ -81,7 +85,7 @@ NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& 
 }
 
 // ---------------------------------------------------------------------------
-// Ονόματα
+// Names
 // ---------------------------------------------------------------------------
 
 std::string default_via_padstack(const Board& board) {
@@ -105,7 +109,7 @@ std::string quote(std::string_view name) {
 }
 
 // ---------------------------------------------------------------------------
-// Εγγραφή
+// Writing
 // ---------------------------------------------------------------------------
 
 SesStats write_ses(std::ostream& out, const Board& board, const grid::RoutingGrid& rg,

@@ -1,9 +1,14 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Εξαγωγή αποτελέσματος routing σε Specctra Session (.ses), για το
-// "File → Import → Specctra Session" του KiCad.
+// @file ses_exporter.hpp
+// @brief Writes the routing result as a Specctra Session (.ses) file for
+//        KiCad's "File -> Import -> Specctra Session".
 //
-// ─── Μορφή ───────────────────────────────────────────────────────────────────
+// Problem solved
+//   Closes the round trip KiCad -> DSN -> router -> SES -> KiCad: grid cell
+//   chains become polyline wires and vias in KiCad's coordinate system.
+//
+// ─── Format ──────────────────────────────────────────────────────────────────
 //   (session NAME
 //     (base_design DESIGN)
 //     (placement (resolution um 10))
@@ -17,18 +22,24 @@
 //           (wire (path LAYER WIDTH x1 y1 x2 y2 ...))
 //           (via VIA x y)))))
 //
-// Το KiCad (specctra_import) διαβάζει τα routes από το (network_out ..), όχι από
-// (network ..), και βρίσκει τα via padstacks στο (library_out ..): γι' αυτό
-// γράφονται και τα δύο. Οι συντεταγμένες είναι ακέραιοι στη μονάδα του
-// (resolution um 10) = 0.1 µm, στο σύστημα του DSN (y προς τα πάνω, όπως το
-// κρατά ο parser), οπότε το KiCad τα τοποθετεί όπως τα έδωσε.
+// KiCad (specctra_import) reads routes from (network_out ..), not
+// (network ..), and finds via padstacks in (library_out ..): so both are
+// written.
 //
-// ─── Απλοποίηση ──────────────────────────────────────────────────────────────
-// Η διαδρομή του router είναι αλυσίδα κελιών. Διαδοχικά βήματα με την ίδια
-// κατεύθυνση (ορθογώνια ή διαγώνια) ενώνονται σε ένα ευθύγραμμο τμήμα, οπότε
-// κάθε (path ..) έχει μόνο τις γωνίες. Αλλαγή layer → τέλος του path και via
-// στο (x, y) της αλλαγής, εκτός αν γίνεται μέσα σε through-hole pin του ίδιου
-// net (η οπή του pad είναι ήδη η σύνδεση).
+// Units & coordinate conventions
+//   Coordinates are integers in the unit of (resolution um 10) = 0.1 µm =
+//   100 nm, in DSN space (y axis UP, as the parser keeps it), so KiCad places
+//   them exactly where it gave them.
+//
+// ─── Simplification ──────────────────────────────────────────────────────────
+// The router's route is a chain of cells. Consecutive steps in the same
+// direction (orthogonal or diagonal) are merged into one straight segment, so
+// every (path ..) holds only its corners. A layer change ends the path and
+// emits a via at the (x, y) of the change, unless it happens inside a
+// through-hole pin of the same net (the pad's hole already is the connection).
+//
+// Callers / dependencies
+//   app/pipeline, main.cpp, tests. Depends on grid_builder, board, pathfinder.
 #pragma once
 
 #include "grid/grid_builder.hpp"
@@ -43,45 +54,53 @@
 
 namespace pcb::ses {
 
-/// Ένα (path ..): πολυγωνική γραμμή σε ένα layer, μόνο με τις γωνίες της.
+/// @brief One (path ..): a polyline on one layer, corners only.
 struct WirePath {
     LayerId            layer{};
-    std::vector<Point> points;  ///< σε nm, ≥ 2 σημεία
+    std::vector<Point> points;  ///< in nm, ≥ 2 points
 };
 
+/// @brief Physical geometry of one routed net.
 struct NetGeometry {
     NetId                 net{};
     std::vector<WirePath> wires;
-    std::vector<Point>    vias;           ///< μοναδικές θέσεις, σε nm
-    double                length_nm = 0;  ///< συνολικό μήκος των wires
+    std::vector<Point>    vias;           ///< unique positions, in nm
+    double                length_nm = 0;  ///< total wire length
 };
 
-/// Κελιά → wires + vias, με συγχώνευση συγγραμμικών βημάτων.
+/// @brief Cells -> wires + vias, merging collinear steps.
+/// @param rg Routing grid (cell -> nm). @param route One net's route.
+/// @return Its geometry. O(route cells).
 [[nodiscard]] NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& route);
 
+/// @brief Header fields of the session file.
 struct SesOptions {
-    std::string session_name = "routed";  ///< συνήθως το όνομα του .ses
-    std::string design_name  = "design";  ///< το DSN από το οποίο προήλθε
-    std::string via_padstack;             ///< κενό → default_via_padstack(rules)
+    std::string session_name = "routed";  ///< usually the .ses file name
+    std::string design_name  = "design";  ///< the DSN it came from
+    std::string via_padstack;             ///< empty -> default_via_padstack(rules)
     std::string host_cad     = "pcb_autorouter";
     std::string host_version = "0.1";
 };
 
+/// @brief Counts of what was written.
 struct SesStats {
-    std::size_t nets      = 0;  ///< nets με τουλάχιστον ένα wire ή via
-    std::size_t wires     = 0;  ///< πλήθος (wire ..)
-    std::size_t segments  = 0;  ///< ευθύγραμμα τμήματα μέσα στα paths
+    std::size_t nets      = 0;  ///< nets with at least one wire or via
+    std::size_t wires     = 0;  ///< number of (wire ..)
+    std::size_t segments  = 0;  ///< straight segments inside the paths
     std::size_t vias      = 0;
     double      length_nm = 0;
 };
 
-/// Όνομα via padstack σε στυλ KiCad, π.χ. "Via[0-1]_600:300_um".
+/// @brief KiCad-style via padstack name, e.g. "Via[0-1]_600:300_um".
 [[nodiscard]] std::string default_via_padstack(const Board& board);
 
-/// Βάζει εισαγωγικά αν το όνομα έχει κενά, παρενθέσεις ή είναι κενό.
+/// @brief Quotes a name if it is empty or contains spaces or parentheses.
 [[nodiscard]] std::string quote(std::string_view name);
 
-/// Γράφει το .ses. Περιλαμβάνει μόνο τα nets με routed == true.
+/// @brief Writes the .ses. Only nets with routed == true are included.
+/// @param out Stream. @param board Board (net names, layers, rules).
+/// @param rg Routing grid. @param result Routes. @param opt Header options.
+/// @return What was written. O(total route cells).
 SesStats write_ses(std::ostream& out, const Board& board, const grid::RoutingGrid& rg,
                    const router::RouteResult& result, const SesOptions& opt = {});
 

@@ -1,0 +1,98 @@
+# Contributing
+
+This project turns an LTspice schematic into a routed through-hole PCB, fully
+offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
+
+| Phase | Scope                                   | Location           | Status |
+|-------|-----------------------------------------|--------------------|--------|
+| 1     | LTspice `.asc` lexer, parser, netlist   | `src/spice/`       | done   |
+| 2A    | Lab/Fab design rules, THT footprint DB  | `src/footprint/`   | done   |
+| 2B    | Component mapper and review lock        | `src/footprint/`   | done   |
+| 3     | Auto-placer                             | planned            |        |
+| 4     | Jumpers and copper pour                 | planned            |        |
+| 5     | Dear ImGui GUI                          | planned            |        |
+
+## Quality standard (required for every commit, and for Phases 3, 4 and 5)
+
+A phase or change is **not** ready to commit until all of the following hold.
+
+### 1. Complete Doxygen headers
+
+- **File header** on every `.hpp` and `.cpp`, after the SPDX line, covering:
+  - `@file` and `@brief`;
+  - the physical or algorithmic problem the file solves;
+  - units and coordinate conventions: integer nm (`pcb::Coord`) and y up for
+    board space, LTspice units and y down for schematic space, grid cells for
+    the router;
+  - callers and dependencies: who uses the file and what it includes.
+- **`/// @brief`** on every public struct, class, enum and function.
+- **`@param`, `@return` and `@throws`** where they are not obvious.
+- **Complexity notes** (`O(...)`) on any routine that does more than constant
+  work, and memory cost where it matters.
+- Data members get a trailing `///<` comment whenever the unit or meaning is
+  not obvious from the name.
+
+### 2. Inline explanatory comments
+
+Explain *why*, not *what*. Every non-obvious technique needs a comment at the
+point where it is used, for example:
+
+- numeric conventions: rounding direction, `floor_div` / `ceil_div`,
+  overflow-safe products;
+- geometric transforms and sign conventions (rotation direction, mirror
+  order);
+- algorithmic tricks: Union-Find, epoch reset, negotiated congestion, cost
+  terms;
+- manufacturing assumptions: clearance arithmetic, pad growth, pin-1 and
+  polarity rules.
+
+Phase-specific topics that must be documented this way:
+
+- **Phase 3 (Auto-Placer):**
+  - the placement cost function and its weights;
+  - how a placement is legalised onto the 2.54 mm grid;
+  - how routing channels are reserved for LabDIY versus FabHouse;
+  - how rotation is chosen (0° or 90° only);
+  - the rules for anchoring parts to the board perimeter.
+- **Phase 4 (Jumpers / Pour):**
+  - when a jumper is inserted instead of a via;
+  - the pour clearance and thermal-relief geometry, with units;
+  - how islands are detected and removed.
+- **Phase 5 (Dear ImGui GUI):**
+  - the frame and loop model;
+  - which state is owned where;
+  - how the review lock (`MappedDesign::has_unconfirmed_components`) gates
+    export;
+  - the threading rules between the UI and the router.
+
+### 3. Zero warnings, all tests passing
+
+The project builds with `-Wall -Wextra -Wpedantic` (or the equivalent flags).
+Before committing:
+
+```bash
+export PATH="/c/msys64/ucrt64/bin:$PATH"   # Windows / Git Bash: MSYS2 UCRT64 toolchain first
+cmake --build build                        # must print no warnings
+ctest --test-dir build --output-on-failure # every test must pass
+```
+
+New behaviour requires new tests under `tests/`, registered in
+`CMakeLists.txt`.
+
+### 4. Documentation-only changes
+
+A change that only touches comments must not alter code. To verify this,
+compare comment-stripped sources before and after the change:
+
+```bash
+g++ -fpreprocessed -dD -E -P file.cpp
+```
+
+The outputs must be identical once whitespace is normalised.
+
+## Git workflow
+
+- Work on `feature/ltspice-to-pcb`. Never commit to or push `main` directly.
+- Use Conventional Commit messages, such as `feat(footprint): ...` or
+  `perf(router): ...`.
+- Do not commit build outputs (`build/`) or generated board files.

@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file route.cpp
+// @brief Route bookkeeping: via detection and cell de-duplication.
 #include "router/route.hpp"
 
 #include <algorithm>

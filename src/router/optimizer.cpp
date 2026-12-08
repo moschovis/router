@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file optimizer.cpp
+// @brief Shortcut and miter passes over routed segments (see optimizer.hpp).
 #include "router/optimizer.hpp"
 
 #include <algorithm>
@@ -18,12 +21,16 @@ struct Dir {
     friend bool operator==(Dir, Dir) = default;
 };
 
+/// @brief Optimizes the segments of one net, which has been removed from the
+///        Occupancy so its own halo does not block it. `anchors` are cells
+///        that must not move (segment joints, pins).
 class NetOptimizer {
 public:
     NetOptimizer(const grid::RoutingGrid& rg, const Occupancy& occ, const OptimizerOptions& opt,
                  OptimizerStats& st, NetId net, std::vector<CellIndex> anchors)
         : g_{rg.grid}, occ_{occ}, opt_{opt}, st_{st}, net_{net}, anchors_{std::move(anchors)} {}
 
+    /// @brief Alternates shortcut and miter until neither changes p (≤ max_passes).
     void optimize(std::vector<CellIndex>& p) {
         for (int pass = 0; pass < opt_.max_passes; ++pass) {
             const bool a = shortcut(p);
@@ -32,6 +39,7 @@ public:
         }
     }
 
+    /// @return Sum of base step costs along p (no congestion terms).
     [[nodiscard]] double path_cost(const std::vector<CellIndex>& p) const {
         double c = 0;
         for (std::size_t k = 1; k < p.size(); ++k) c += step_cost(p[k - 1], p[k]);
@@ -39,13 +47,13 @@ public:
     }
 
 private:
-    // -- Βοηθητικά ----------------------------------------------------------
+    // -- Helpers -------------------------------------------------------------
     [[nodiscard]] Dir dir(CellIndex a, CellIndex b) const {
         const GridPos p = g_.pos(a), q = g_.pos(b);
         return {q.x - p.x, q.y - p.y,
                 static_cast<int>(q.layer.index()) - static_cast<int>(p.layer.index())};
     }
-    /// Base κόστος του βήματος a → b, με το direction bias του layer (ίδιο με το A*).
+    /// @brief Base cost of step a -> b with the layer's direction bias (same as A*).
     [[nodiscard]] double step_cost(CellIndex a, CellIndex b) const {
         const Dir d = dir(a, b);
         if (d.dz != 0) return opt_.costs.via;
@@ -56,7 +64,7 @@ private:
     [[nodiscard]] bool is_anchor(CellIndex c) const {
         return std::binary_search(anchors_.begin(), anchors_.end(), c);
     }
-    /// Ο κόμβος μπορεί να γίνει κόμβος track αυτού του net;
+    /// @brief Can this node become a track node of this net (passable, no foreign halo)?
     [[nodiscard]] bool node_ok(CellIndex c) const {
         return g_.at(c).passable_for(net_) && occ_.track_clear(c);
     }
@@ -73,12 +81,12 @@ private:
             anch_[k] = (k > 0 ? anch_[k - 1] : 0) + (is_anchor(p[k]) ? 1 : 0);
         }
     }
-    /// 1 αν ο κόμβος k είναι στροφή (με τους τρέχοντες γείτονές του).
+    /// @return 1 if node k is a bend (given its current neighbours).
     [[nodiscard]] int bend_at(const std::vector<CellIndex>& p, std::size_t k) const {
         return (k > 0 && k + 1 < p.size() && !(dir(p[k - 1], p[k]) == dir(p[k], p[k + 1]))) ? 1 : 0;
     }
-    /// Στροφές αν το p[i..j] γίνει octile γραμμή (m διαγώνια, s ευθεία), μαζί
-    /// με τις συνδέσεις στους κόμβους i και j.
+    /// @brief Bends if p[i..j] became an octile line (m diagonal, s straight
+    ///        steps), including the joints at nodes i and j.
     [[nodiscard]] int line_bends(const std::vector<CellIndex>& p, std::size_t i, std::size_t j, int m, int s,
                                  bool diag_first) const {
         if (m == 0 && s == 0) {  // loop: τα p[i-1] → p[i] → p[j+1] ενώνονται απευθείας
@@ -96,14 +104,14 @@ private:
         return n;
     }
 
-    /// Πλήθος στο ανοιχτό διάστημα (i, j) ενός prefix πίνακα.
+    /// @brief Count over the open interval (i, j) of a prefix-sum array. O(1).
     [[nodiscard]] static int between(const std::vector<int>& pre, std::size_t i, std::size_t j) {
         return j > i + 1 ? pre[j - 1] - pre[i] : 0;
     }
 
-    /// Κανονική octile γραμμή από `a` σε `b` στο ίδιο layer: m διαγώνια και s
-    /// ευθεία βήματα. Γράφει στο line_ τους κόμβους μετά το a, μέχρι και το b.
-    /// Επιστρέφει false αν κάποιος ενδιάμεσος κόμβος ή γωνία δεν επιτρέπεται.
+    /// @brief Canonical octile line from `a` to `b` on one layer: m diagonal and
+    ///        s straight steps. Writes the nodes after a, up to and including b,
+    ///        into line_. @return false if any node or corner is not allowed.
     bool make_line(CellIndex a, CellIndex b, bool diag_first) {
         line_.clear();
         const GridPos pa = g_.pos(a), pb = g_.pos(b);
@@ -131,7 +139,7 @@ private:
         return true;
     }
 
-    /// p[i+1 .. j-1] ← line_ χωρίς το τελευταίο (= p[j]).
+    /// @brief p[i+1 .. j-1] <- line_ without its last node (= p[j]).
     void splice(std::vector<CellIndex>& p, std::size_t i, std::size_t j) {
         std::vector<CellIndex> out;
         out.reserve(p.size());
@@ -142,6 +150,9 @@ private:
     }
 
     // -- 1. Shortcut ----------------------------------------------------------
+    /// @brief Replaces sub-paths by octile lines when (cost, bends) strictly
+    ///        decreases. Prefix sums make each candidate O(line length).
+    /// @return true if p changed.
     bool shortcut(std::vector<CellIndex>& p) {
         bool changed = false;
         rebuild_prefix(p);
@@ -182,7 +193,9 @@ private:
         return changed;
     }
 
-    // -- 2. Miter 90° γωνιών --------------------------------------------------
+    // -- 2. Miter 90° corners ---------------------------------------------------
+    /// @brief Chamfers 90° corners with the longest legal 45° segment.
+    /// @return true if p changed.
     bool miter(std::vector<CellIndex>& p) {
         bool changed = false;
         rebuild_prefix(p);

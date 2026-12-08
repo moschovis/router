@@ -1,18 +1,32 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Parser για το υποσύνολο του Specctra DSN που εξάγει το KiCad.
+// @file dsn_parser.hpp
+// @brief Parser for the subset of Specctra DSN that KiCad exports; builds a
+//        pcb::Board (outline, layers, rules, placed pads, nets).
 //
-// Υποστηρίζονται:
-//   (resolution UNIT N), (unit UNIT)        → κανονικοποίηση σε nm
+// Problem solved
+//   Turns KiCad's "Export Specctra DSN" output into the router's in-memory
+//   board: footprint images are instantiated at their placements (mirror for
+//   the back side, rotate, translate) so every pad ends up in absolute board
+//   coordinates.
+//
+// Supported:
+//   (resolution UNIT N), (unit UNIT)        -> normalisation to nm
 //   (structure (layer ..) (boundary ..) (rule ..) (via ..) (grid ..))
-//   (library (image ..) (padstack ..))       → pins και σχήματα pads
-//   (placement (component IMG (place ..)))   → θέσεις εξαρτημάτων
-//   (network (net NAME (pins ..)))           → nets
-// Ό,τι άλλο (keepouts, wiring, class, polygons σε structure, κ.λπ.) προσπερνιέται
-// με ταίριασμα παρενθέσεων, χωρίς λάθος.
+//   (library (image ..) (padstack ..))       -> pins and pad shapes
+//   (placement (component IMG (place ..)))   -> component placements
+//   (network (net NAME (pins ..)))           -> nets
+// Everything else (keepouts, wiring, class, structure polygons, ...) is
+// skipped by parenthesis matching, without error.
 //
-// Σύστημα συντεταγμένων: κρατάμε το σύστημα του DSN (y προς τα πάνω), χωρίς flip.
-// Ο SES writer θα γράφει στο ίδιο σύστημα, οπότε το KiCad τα βρίσκει όπως τα έδωσε.
+// Units & coordinate conventions
+//   Integer nanometers (100'000 nm = 0.1 mm). The DSN coordinate system is
+//   kept as is (y axis UP), with no flip; the SES writer uses the same system,
+//   so KiCad gets the routes back exactly where it expects them.
+//
+// Callers / dependencies
+//   app/pipeline.cpp, main.cpp and the tests. Depends on dsn_lexer.hpp and
+//   model/board.hpp.
 #pragma once
 
 #include "dsn/dsn_lexer.hpp"
@@ -26,27 +40,39 @@
 
 namespace pcb::dsn {
 
+/// @brief Result of parsing one DSN file.
 struct ParseResult {
     Board                    board;
-    /// Όνομα από το (pcb NAME ...): το KiCad γράφει τη διαδρομή του αρχείου.
+    /// Name from (pcb NAME ...): KiCad writes the file path here.
     std::string              design_name;
-    /// Padstack του (structure (via NAME)), π.χ. "Via[0-1]_600:300_um". Κενό αν λείπει.
+    /// Padstack of (structure (via NAME)), e.g. "Via[0-1]_600:300_um". Empty if absent.
     std::string              via_padstack;
-    /// Μη μοιραία θέματα: προσεγγίσεις σχημάτων, άγνωστα pins σε nets κ.λπ.
+    /// Non-fatal issues: approximated shapes, unknown pins in nets, etc.
     std::vector<std::string> warnings;
 };
 
-/// Διαβάζει DSN από μνήμη. Ρίχνει DsnError για συντακτικά λάθη.
+/// @brief Parses DSN text held in memory.
+/// @param text Whole DSN file.
+/// @return Board, design name, via padstack and non-fatal warnings.
+/// @throws DsnError on syntax/structure errors (with line and column).
+/// @note O(N) in the file size plus O(P) per net for pin lookups (hash map).
 [[nodiscard]] ParseResult parse_dsn(std::string_view text);
 
-/// Διαβάζει DSN από αρχείο. Ρίχνει std::runtime_error αν δεν ανοίγει.
+/// @brief Reads and parses a DSN file.
+/// @param path File path. @return As parse_dsn().
+/// @throws std::runtime_error if the file cannot be opened; DsnError on bad content.
 [[nodiscard]] ParseResult parse_dsn_file(const std::filesystem::path& path);
 
-/// nm ανά μονάδα DSN: "inch", "mil", "cm", "mm", "um". nullopt για άγνωστη.
+/// @brief Nanometers per DSN unit.
+/// @param unit "inch", "mil", "cm", "mm" or "um".
+/// @return nm per unit, or nullopt for an unknown unit.
 [[nodiscard]] std::optional<Coord> nm_per_unit(std::string_view unit) noexcept;
 
-/// Μετατρέπει δεκαδικό αριθμό DSN (π.χ. "-1480.5") σε nm, με ακέραια αριθμητική
-/// και στρογγύλευση στο πλησιέστερο nm. nullopt αν δεν είναι αριθμός ή υπερχειλίζει.
+/// @brief Converts a DSN decimal number (e.g. "-1480.5") to nm using integer
+///        arithmetic only, rounding to the nearest nm — no binary floating
+///        point, so "0.1" mm is exactly 100'000 nm.
+/// @param s Decimal text. @param nm_per_unit Scale from nm_per_unit().
+/// @return Length in nm, or nullopt if not a number or on overflow.
 [[nodiscard]] std::optional<Coord> parse_length(std::string_view s, Coord nm_per_unit) noexcept;
 
 }  // namespace pcb::dsn

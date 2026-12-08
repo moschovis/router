@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file astar.cpp
+// @brief A* implementation: flat binary heap, PathFinder step cost,
+//        layer-aware heuristic and the neighbour-expansion inner loop.
+//        See astar.hpp for the cost model and its admissibility argument.
 #include "router/astar.hpp"
 
 #include <algorithm>
@@ -21,9 +26,9 @@ AStar::AStar(const Grid3D& grid, SearchCosts costs)
 }
 
 // ---------------------------------------------------------------------------
-// Flat binary min-heap (κλειδί f, ισοβαθμία → μεγαλύτερο g, δηλ. πιο κοντά
-// στο target). Δεν χρησιμοποιεί std::priority_queue ώστε το clear() να κρατά
-// τη χωρητικότητα και να ελέγχουμε πλήρως τις κινήσεις μνήμης.
+// Flat binary min-heap (key f; ties -> larger g, i.e. closer to the target).
+// std::priority_queue is not used so that clear() keeps the capacity and all
+// memory traffic is under our control. push/pop are O(log n).
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -32,6 +37,7 @@ inline bool before(float fa, float ga, float fb, float gb) noexcept {
 }
 }  // namespace
 
+/// @brief Sift-up insertion. O(log n), no allocation once warmed up.
 void AStar::heap_push(HeapNode n) noexcept {
     heap_.push_back(n);  // χωρίς realloc όταν size < capacity
     std::size_t i = heap_.size() - 1;
@@ -44,6 +50,7 @@ void AStar::heap_push(HeapNode n) noexcept {
     heap_[i] = n;
 }
 
+/// @brief Removes and returns the minimum-f node. O(log n).
 AStar::HeapNode AStar::heap_pop() noexcept {
     assert(!heap_.empty());
     const HeapNode top  = heap_.front();
@@ -87,11 +94,13 @@ void AStar::set_terminals(std::span<const CellIndex> pins) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Κόστη
+// Costs
 // ---------------------------------------------------------------------------
 
-// Τα step_cost / heuristic / relax ορίζονται εδώ, στο ίδιο translation unit με
-// το search(), ώστε ο compiler να τα κάνει inline στο inner loop.
+// step_cost / heuristic / relax are defined here, in the same translation
+// unit as search(), so the compiler can inline them into the inner loop.
+// Negotiated congestion (PathFinder): history accumulates across iterations,
+// present = p_fac · (number of other nets' halos covering this cell).
 float AStar::step_cost(CellIndex to, float base) const noexcept {
     const GridCell& c = grid_.at(to);
     const float present = track_halo_.empty()
@@ -102,10 +111,10 @@ float AStar::step_cost(CellIndex to, float base) const noexcept {
 
 namespace {
 
-/// Κάτω φράγμα του κόστους για μετατόπιση (dx, dy) ≥ 0 με κινήσεις κόστους
-/// a (οριζόντια), b (κάθετη), d (διαγώνια): η τιμή του LP
-///     min a·h + b·v + d·k   με   h + k ≥ dx,  v + k ≥ dy
-/// στις κορυφές του. Μονότονη και υποπροσθετική, άρα consistent heuristic.
+/// @brief Lower bound of the cost of a displacement (dx, dy) ≥ 0 with move
+///        costs a (horizontal), b (vertical), d (diagonal): the value of the LP
+///            min a·h + b·v + d·k   with   h + k ≥ dx,  v + k ≥ dy
+///        at its vertices. Monotone and sub-additive, hence a consistent heuristic.
 inline float planar_lb(std::int32_t dx, std::int32_t dy, float a, float b, float d, bool diag) noexcept {
     const float fx = static_cast<float>(dx), fy = static_cast<float>(dy);
     const float straight = a * fx + b * fy;
@@ -115,12 +124,15 @@ inline float planar_lb(std::int32_t dx, std::int32_t dy, float a, float b, float
     return std::min(straight, std::min(mixed, d * std::max(fx, fy)));
 }
 
+/// @brief Distance of v from the interval [lo, hi] (0 inside).
 inline std::int32_t gap(std::int32_t v, std::int32_t lo, std::int32_t hi) noexcept {
     return v < lo ? lo - v : (v > hi ? v - hi : 0);
 }
 
 }  // namespace
 
+/// @brief Layer-aware consistent heuristic (see astar.hpp). O(1): uses the
+///        targets' bounding boxes, not the individual targets.
 float AStar::heuristic(std::int32_t x, std::int32_t y, std::size_t z) const noexcept {
     const bool diag = costs_.allow_diagonal;
     // Αλλαγή layer: ≥ 1 via + φθηνότερη επίπεδη απόσταση ως οποιοδήποτε target.
@@ -136,6 +148,8 @@ float AStar::heuristic(std::int32_t x, std::int32_t y, std::size_t z) const noex
     return std::min(stay, leave);
 }
 
+// Standard A* relaxation with lazy deletion: a better g simply pushes a new
+// heap entry; stale entries are skipped when popped.
 inline void AStar::relax(CellIndex from, float g_from, CellIndex to, std::int32_t x, std::int32_t y,
                          std::size_t z, float base, float mult) noexcept {
     const float ng = g_from + step_cost(to, base) * mult;
@@ -146,7 +160,7 @@ inline void AStar::relax(CellIndex from, float g_from, CellIndex to, std::int32_
 }
 
 // ---------------------------------------------------------------------------
-// Αναζήτηση
+// Search
 // ---------------------------------------------------------------------------
 
 CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
@@ -219,8 +233,10 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         const SearchCosts::Moves mv = escape ? SearchCosts::Moves{costs_.ortho, costs_.ortho, costs_.diag}
                                              : SearchCosts::Moves{lz.h, lz.v, lz.d};
 
-        // Ορθογώνιες κινήσεις. Οι περάσιμοι γείτονες κρατιούνται για τον
-        // έλεγχο corner cutting των διαγωνίων.
+        // Flat-index neighbours (grid3d.hpp layout): ±x = ±1, ±y = ±stride_y,
+        // ±z = ±stride_z — pure additions, no (x, y, z) -> index multiply.
+        // Orthogonal moves. Passable neighbours are remembered for the
+        // diagonals' corner-cutting check.
         bool open_xm = false, open_xp = false, open_ym = false, open_yp = false;
         const CellIndex xm{ci - 1}, xp{ci + 1}, ym{ci - sy}, yp{ci + sy};
         if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, z, mv.h); }
@@ -242,7 +258,8 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
             diag(open_xp, open_yp, CellIndex{ci + 1 + sy}, p.x + 1, p.y + 1);
         }
 
-        // Vias: z ± 1 στο ίδιο (x, y). Το κόστος via δεν εξαρτάται από το bias.
+        // Vias: z ± 1 at the same (x, y). The via cost ignores the direction bias;
+        // it is scaled by the via-halo congestion of both cells (via_penalty).
         const GridCell& here = grid_.at(cur.cell);
         const auto via = [&](CellIndex to, std::size_t tz) {
             const GridCell& there = grid_.at(to);

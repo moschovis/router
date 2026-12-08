@@ -1,4 +1,17 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file dsn_parser.cpp
+// @brief Specctra DSN -> pcb::Board (see dsn_parser.hpp for the supported subset).
+//
+// Two passes over the text:
+//   1. prescan_units(): find (resolution ..)/(unit ..) first, because a DSN
+//      file may give coordinates before declaring their unit.
+//   2. A recursive-descent walk that records every block into intermediate
+//      definitions (independent of block order in the file), then build()
+//      instantiates images at their placements and creates the Board.
+// Lengths are parsed with integer arithmetic straight into nm; only
+// non-orthogonal rotations go through double (rounded to the nearest nm).
+// Overall O(N) in the file size; pin lookups use hash maps (O(1) average).
 #include "dsn/dsn_parser.hpp"
 
 #include <algorithm>
@@ -11,7 +24,7 @@
 namespace pcb::dsn {
 
 // ---------------------------------------------------------------------------
-// Αριθμοί και μονάδες
+// Numbers and units
 // ---------------------------------------------------------------------------
 
 std::optional<Coord> nm_per_unit(std::string_view u) noexcept {
@@ -23,6 +36,8 @@ std::optional<Coord> nm_per_unit(std::string_view u) noexcept {
     return std::nullopt;
 }
 
+// Fixed-point parse: integer part and up to 9 fractional digits are kept as
+// integers, then scaled: v = ip*scale + round(frac*scale / 10^digits).
 std::optional<Coord> parse_length(std::string_view s, Coord scale) noexcept {
     std::size_t i = 0;
     bool neg = false;
@@ -54,11 +69,13 @@ std::optional<Coord> parse_length(std::string_view s, Coord scale) noexcept {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Γεωμετρικοί μετασχηματισμοί
+// Geometric transforms
 // ---------------------------------------------------------------------------
 
-/// Περιστροφή γύρω από την αρχή, αριστερόστροφα σε μοίρες (σύμβαση Specctra).
-/// Ακριβής για πολλαπλάσια των 90°, αλλιώς στρογγύλευση στο nm.
+/// @brief Rotates about the origin, counter-clockwise in degrees (Specctra
+///        convention). Exact for multiples of 90°, otherwise rounded to the nm.
+/// @param p Point (nm). @param deg Angle in degrees (any sign).
+/// @return Rotated point. O(1).
 Point rotate(Point p, double deg) {
     double d = std::fmod(deg, 360.0);
     if (d < 0) d += 360.0;
@@ -72,9 +89,9 @@ Point rotate(Point p, double deg) {
     return {std::llround(x * c - y * s), std::llround(x * s + y * c)};
 }
 
-/// Τοποθέτηση image στο board: (mirror x αν back) → rotate → translate.
-/// ΣΗΜ.: η σειρά mirror/rotate για τη back πλευρά θέλει επιβεβαίωση με πραγματικό
-/// board του KiCad (βλ. test σε board με εξαρτήματα στο B.Cu).
+/// @brief Placement of an image on the board: (mirror x if back) -> rotate -> translate.
+/// @note The mirror/rotate order for the back side still needs confirming on a
+///       real KiCad board with parts on B.Cu.
 struct Placement {
     Point  origin{};
     double rotation = 0.0;
@@ -86,7 +103,7 @@ struct Placement {
     }
 };
 
-/// Μετασχηματισμός pin μέσα στο image: rotate (pin) → translate (pin).
+/// @brief Transform of a pin inside its image: rotate (pin) -> translate (pin).
 struct PinXform {
     Point  pos{};
     double rotation = 0.0;
@@ -94,50 +111,59 @@ struct PinXform {
 };
 
 // ---------------------------------------------------------------------------
-// Ενδιάμεσα δεδομένα (ανεξάρτητα από τη σειρά των blocks στο αρχείο)
+// Intermediate data (independent of the order of blocks in the file).
+// string_views point into the DSN text, which outlives the Parser.
 // ---------------------------------------------------------------------------
 
+/// @brief Geometry kinds a DSN padstack shape can have.
 enum class ShapeKind : std::uint8_t { Circle, Rect, Polygon, Path };
 
+/// @brief One shape of a padstack, in padstack-local coordinates.
 struct ShapeDef {
-    std::string_view   layer;     ///< όνομα layer, "signal" ή "*.Cu" για όλα
+    std::string_view   layer;     ///< layer name, or "signal" / "*.Cu" for all layers
     ShapeKind          kind{};
     Coord              diameter = 0;  ///< Circle
-    Coord              width = 0;     ///< Path (πάχος γραμμής)
-    std::vector<Point> points;        ///< Circle: κέντρο, Rect: 2 γωνίες, Polygon/Path: κορυφές
+    Coord              width = 0;     ///< Path (line width)
+    std::vector<Point> points;        ///< Circle: centre, Rect: 2 corners, Polygon/Path: vertices
 };
 
+/// @brief (padstack NAME ...): the copper of one pad on each layer.
 struct PadstackDef {
     std::vector<ShapeDef> shapes;
 };
 
+/// @brief (pin PADSTACK [(rotate A)] ID X Y) inside an image.
 struct ImagePin {
     std::string_view padstack;
     std::string_view id;
     PinXform         xform;
 };
 
+/// @brief (image NAME ...): a footprint, as a list of pins.
 struct ImageDef {
     std::vector<ImagePin> pins;
 };
 
+/// @brief (place REF X Y SIDE ROT): one placed component instance.
 struct PlaceDef {
     std::string_view image;
     std::string_view ref;
     Placement        place;
 };
 
+/// @brief (net NAME (pins REF-PIN ...)).
 struct NetDef {
     std::string_view              name;
     std::vector<std::string_view> pins;
 };
 
+/// @brief (layer NAME ...); order defines LayerId.
 struct LayerDef {
     std::string_view name;
 };
 
 struct BoundaryDef {
-    bool               is_pcb = false;  ///< "pcb" (περίγραμμα) ή "signal" (περιοχή routing)
+    bool               is_pcb = false;  ///< "pcb" (board outline) or "signal" (routing area)
     std::vector<Point> points;
 };
 
@@ -145,10 +171,14 @@ struct BoundaryDef {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// @brief Recursive-descent DSN parser. One instance parses one text.
 class Parser {
 public:
+    /// @param text DSN source; must outlive the Parser.
     explicit Parser(std::string_view text) : lex_{text} {}
 
+    /// @brief Runs both passes and builds the result.
+    /// @throws DsnError on malformed input.
     ParseResult run() {
         scale_ = prescan_units();
         lex_ = Lexer{lex_.text()};
@@ -172,7 +202,7 @@ public:
     }
 
 private:
-    // -- Βασικά -----------------------------------------------------------------
+    // -- Basics: each helper consumes one token or fails with a position --------
     Token expect(TokenKind k) {
         const Token t = lex_.next();
         if (t.kind != k)
@@ -203,9 +233,10 @@ private:
         return t.kind == TokenKind::Atom && parse_length(t.text, 1).has_value();
     }
 
-    /// Διατρέχει τα στοιχεία της τρέχουσας λίστας μέχρι το ')'. Για κάθε υπο-λίστα
-    /// καλεί on_list(head) που πρέπει να καταναλώσει και το ')' της. Οι μεμονωμένες
-    /// λέξεις περνούν στο on_word (προεπιλογή: αγνοούνται).
+    /// @brief Walks the elements of the current list up to its ')'.
+    /// @param on_list Called with the head word of every sub-list; it must
+    ///        also consume that sub-list's ')'.
+    /// @param on_word Called for bare words (default overload: ignored).
     template <typename OnList, typename OnWord>
     void children(OnList&& on_list, OnWord&& on_word) {
         for (;;) {
@@ -223,8 +254,9 @@ private:
         children(std::forward<OnList>(on_list), [](const Token&) {});
     }
 
-    /// Διαβάζει ζεύγη συντεταγμένων μέχρι το επόμενο '(' ή ')'. Κάθε λέξη εδώ
-    /// πρέπει να είναι αριθμός, αλλιώς λάθος με θέση.
+    /// @brief Reads coordinate pairs up to the next '(' or ')'. Every word must
+    ///        be a number, otherwise a positioned error is raised.
+    /// @return The points, in nm.
     std::vector<Point> point_list() {
         std::vector<Point> pts;
         while (lex_.peek().is_word()) {
@@ -238,7 +270,10 @@ private:
 
     void warn(std::string msg) { warnings_.push_back(std::move(msg)); }
 
-    // -- Μονάδες (πρώτο πέρασμα, γιατί μπορεί να έρθουν μετά από συντεταγμένες) --
+    // -- Units (first pass, because they may come after coordinates) -----------
+    /// @brief Pass 1: finds the coordinate unit.
+    /// @return nm per DSN coordinate unit: (unit ..) wins over (resolution ..);
+    ///         Specctra's default is inch.
     Coord prescan_units() {
         std::optional<Coord> resolution, unit;
         expect(TokenKind::LParen);
@@ -258,6 +293,7 @@ private:
     }
 
     // -- structure --------------------------------------------------------------
+    /// @brief (structure ...): layers, boundaries, rules, via padstack, grid.
     void structure() {
         children([&](const Token& head) {
             if (head.is("layer")) {
@@ -296,6 +332,9 @@ private:
         });
     }
 
+    /// @brief (rule ...): track width and the general clearance. Typed
+    ///        clearances such as (clearance 50 (type smd_smd)) are special
+    ///        cases and are ignored; the last untyped value wins.
     void rule() {
         children([&](const Token& head) {
             if (head.is("width")) {
@@ -313,6 +352,7 @@ private:
     }
 
     // -- library ------------------------------------------------------------------
+    /// @brief (library ...): images and padstacks.
     void library() {
         children([&](const Token& head) {
             if (head.is("image"))         image();
@@ -321,6 +361,7 @@ private:
         });
     }
 
+    /// @brief (image NAME ...): pins with their padstack and transform.
     void image() {
         const std::string_view name = expect_word().text;
         ImageDef img;
@@ -351,6 +392,7 @@ private:
             warn("duplicate image '" + std::string{name} + "', first one kept");
     }
 
+    /// @brief (padstack NAME ...): circle/rect/polygon/path shapes per layer.
     void padstack() {
         const std::string_view name = expect_word().text;
         PadstackDef ps;
@@ -394,6 +436,7 @@ private:
     }
 
     // -- placement ----------------------------------------------------------------
+    /// @brief (placement (component IMAGE (place REF X Y SIDE ROT)...)).
     void placement() {
         children([&](const Token& head) {
             if (!head.is("component")) { lex_.skip_rest_of_list(); return; }
@@ -426,6 +469,7 @@ private:
     }
 
     // -- network ------------------------------------------------------------------
+    /// @brief (network (net NAME (pins REF-PIN ...)) ...).
     void network() {
         children([&](const Token& head) {
             if (!head.is("net")) { lex_.skip_rest_of_list(); return; }  // class, ...
@@ -443,7 +487,11 @@ private:
         });
     }
 
-    // -- Κατασκευή Board ------------------------------------------------------------
+    // -- Board construction ---------------------------------------------------------
+    /// @brief Layer mask for a padstack shape's layer name.
+    /// @param name Layer name or "signal"/"*.Cu" (= all layers).
+    /// @param flip true for back-side parts: layer i maps to layer n-1-i.
+    /// @return The mask, or nullopt for an unknown layer.
     std::optional<LayerMask> layer_mask(std::string_view name, bool flip) const {
         const std::size_t n = layers_.size();
         if (name == "signal" || name == "*.Cu") return LayerMask::first_n(n);
@@ -453,6 +501,9 @@ private:
         return std::nullopt;
     }
 
+    /// @brief Instantiates every placed image into absolute pads, creates
+    ///        layers/nets, the outline (from the "pcb" boundary) and rules.
+    /// @return The finished ParseResult. O(pads + net pins).
     ParseResult build() {
         ParseResult res;
         Board& board = res.board;
@@ -548,8 +599,8 @@ private:
         return res;
     }
 
-    /// Διάμετρος via από το padstack. Το drill δεν υπάρχει στο DSN· το KiCad το
-    /// γράφει μόνο στο όνομα, π.χ. "Via[0-1]_600:300_um" (ευρετικό).
+    /// @brief Via diameter from its padstack. DSN has no drill size; KiCad only
+    ///        encodes it in the name, e.g. "Via[0-1]_600:300_um" (heuristic).
     void via_rules(DesignRules& r) {
         if (via_padstack_.empty()) return;
         if (const auto ps = padstacks_.find(via_padstack_); ps != padstacks_.end()) {
@@ -565,6 +616,10 @@ private:
         if (unit && drill && *drill > 0) r.via_drill = *drill;
     }
 
+    /// @brief Builds the absolute Pad for one pin of one placed image.
+    ///        Non-rectangular or rotated shapes are approximated by their
+    ///        bounding rectangle/circle (counted in `approximated`).
+    /// @return The pad, or nullopt if no shape lies on a known layer.
     std::optional<Pad> make_pad(const PlaceDef& pl, const ImagePin& pin, const PadstackDef& ps,
                                 std::size_t& approximated) {
         const auto to_board = [&](Point p) { return pl.place.apply(pin.xform.apply(p)); };

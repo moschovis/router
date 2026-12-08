@@ -1,8 +1,17 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// End-to-end pipeline: DSN → Board → 3D grid → PathFinder → optimizer → SES.
-// Το χρησιμοποιούν και το CLI (main.cpp) και το e2e test, ώστε το test να
-// τρέχει ακριβώς τον ίδιο κώδικα με το εκτελέσιμο.
+// @file pipeline.hpp
+// @brief End-to-end routing pipeline:
+//        DSN -> Board -> 3-D grid -> PathFinder -> optimizer -> SES.
+//
+// Problem solved
+//   One entry point that both the CLI (main.cpp) and the e2e test call, so the
+//   test exercises exactly the same code as the executable.
+//
+// Units: integer nm (Board), grid steps (router), 0.1 µm (SES output).
+//
+// Callers / dependencies
+//   main.cpp, tests/e2e_test.cpp. Uses every routing module.
 #pragma once
 
 #include "export/ses_exporter.hpp"
@@ -19,17 +28,19 @@
 
 namespace pcb::app {
 
+/// @brief User-tunable pipeline settings (mirrors the CLI flags).
 struct PipelineOptions {
-    std::optional<Coord> grid_step;        ///< nullopt → από το DSN / προεπιλογή 0.1 mm
-    std::optional<Coord> edge_clearance;   ///< nullopt → DesignRules (προεπιλογή 0.5 mm)
+    std::optional<Coord> grid_step;        ///< nullopt -> from the DSN / default 0.1 mm
+    std::optional<Coord> edge_clearance;   ///< nullopt -> DesignRules (default 0.5 mm)
     int                  max_iterations = 50;
-    float                wrong_way      = 1.25f; ///< layer direction bias (1 = καμία προτίμηση)
-    float                via_cost       = 20.0f; ///< base κόστος via (σε βήματα grid)
+    float                wrong_way      = 1.25f; ///< layer direction bias (1 = no preference)
+    float                via_cost       = 20.0f; ///< base via cost (in grid steps)
     bool                 optimize       = true;  ///< post-route smoothing / via removal
     std::string          session_name   = "routed.ses";
-    std::string          design_name;      ///< κενό → το όνομα του (pcb ..) στο DSN
+    std::string          design_name;      ///< empty -> the (pcb ..) name in the DSN
 };
 
+/// @brief Wall time per phase, in milliseconds.
 struct PhaseTimes {
     double parse_ms  = 0;
     double grid_ms   = 0;
@@ -41,23 +52,27 @@ struct PhaseTimes {
     }
 };
 
+/// @brief Summary of one pipeline run.
 struct PipelineResult {
     PhaseTimes               times;
     std::size_t              nets_total     = 0;  ///< routable nets
     std::size_t              nets_routed    = 0;
     int                      iterations     = 0;
-    std::size_t              conflicts      = 0;  ///< overused κελιά στο τέλος
-    std::vector<std::string> unroutable;          ///< ονόματα nets
-    std::vector<std::string> warnings;            ///< από τον DSN parser
+    std::size_t              conflicts      = 0;  ///< overused cells at the end
+    std::vector<std::string> unroutable;          ///< net names
+    std::vector<std::string> warnings;            ///< from the DSN parser
     std::uint32_t            grid_w = 0, grid_h = 0, grid_layers = 0;
     router::OptimizerStats   optimizer;
     ses::SesStats            ses;
 
+    /// @return true if every net is routed without conflicts.
     [[nodiscard]] bool complete() const noexcept { return conflicts == 0 && unroutable.empty(); }
 };
 
-/// Τρέχει όλο το pipeline και γράφει το SES στο `ses_out`. Ρίχνει για λάθη
-/// εισόδου (DsnError, std::invalid_argument, std::length_error).
+/// @brief Runs the whole pipeline and writes the SES to `ses_out`.
+/// @param dsn_text DSN file contents. @param ses_out Output stream. @param opt Options.
+/// @return Statistics and timings.
+/// @throws DsnError, std::invalid_argument, std::length_error on bad input.
 PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
                             const PipelineOptions& opt = {});
 

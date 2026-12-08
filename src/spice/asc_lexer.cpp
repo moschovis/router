@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file asc_lexer.cpp
+// @brief Encoding detection/transcoding (UTF-8, UTF-16LE/BE, Windows-1252)
+//        and line tokenisation for LTspice .asc/.asy files.
 #include "spice/asc_lexer.hpp"
 
 #include "spice/circuit_graph.hpp"
@@ -23,6 +27,8 @@ namespace {
     return static_cast<std::uint8_t>(s[i]);
 }
 
+/// @brief Appends one code point as UTF-8 (1–4 bytes). Surrogates and
+///        out-of-range values become U+FFFD.
 void append_utf8(std::string& out, char32_t cp) {
     if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
     if (cp < 0x80) {
@@ -42,6 +48,15 @@ void append_utf8(std::string& out, char32_t cp) {
     }
 }
 
+/// @brief UTF-16 -> UTF-8.
+///
+/// UTF-16 stores each character as one or two 16-bit "code units". In
+/// little-endian order (LTspice's choice, as on Windows) the low byte comes
+/// first: 'V' (U+0056) is the bytes 56 00, 'µ' (U+00B5) is B5 00 and
+/// 'Ω' (U+03A9) is A9 03. Characters above U+FFFF use a surrogate pair:
+/// a high unit D800–DBFF followed by a low unit DC00–DFFF, combined as
+///     0x10000 + ((hi − 0xD800) << 10) + (lo − 0xDC00).
+/// An unpaired surrogate is invalid and becomes U+FFFD. O(N).
 [[nodiscard]] std::string decode_utf16(std::string_view bytes, bool little_endian) {
     std::string out;
     out.reserve(bytes.size() / 2 + 16);
@@ -93,7 +108,8 @@ void append_utf8(std::string& out, char32_t cp) {
     return true;
 }
 
-/// Windows-1252 bytes 0x80..0x9F (0 = undefined, mapped to U+FFFD).
+/// Windows-1252 bytes 0x80..0x9F (0 = undefined, mapped to U+FFFD). Bytes
+/// 0xA0..0xFF coincide with Latin-1 / Unicode, e.g. 0xB5 = 'µ'.
 constexpr std::array<char16_t, 32> kCp1252High = {
     0x20AC, 0,      0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
     0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0,      0x017D, 0,
@@ -101,6 +117,7 @@ constexpr std::array<char16_t, 32> kCp1252High = {
     0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0,      0x017E, 0x0178,
 };
 
+/// @brief Windows-1252 (legacy ANSI LTspice files) -> UTF-8. O(N).
 [[nodiscard]] std::string decode_cp1252(std::string_view bytes) {
     std::string out;
     out.reserve(bytes.size() + 16);
@@ -175,7 +192,9 @@ DecodedText decode_asc_bytes(std::string_view bytes) {
         return {decode_utf16(bytes.substr(2), false), TextEncoding::Utf16BE};
 
     // BOM-less UTF-16 (what LTspice usually writes): .asc/.asy files start with
-    // ASCII text ("Version 4"), so every other byte of the first units is zero.
+    // ASCII text ("Version 4"), so every other byte of the first units is zero:
+    // "Ve" is 56 00 65 00 in UTF-16LE and 00 56 00 65 in UTF-16BE. Plain
+    // ASCII/UTF-8 text never contains NUL bytes, so this test cannot misfire.
     if (n >= 4) {
         const bool le = byte_at(bytes, 0) != 0 && byte_at(bytes, 1) == 0 &&
                         byte_at(bytes, 2) != 0 && byte_at(bytes, 3) == 0;

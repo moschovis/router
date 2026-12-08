@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file component_mapper.cpp
+// @brief Footprint suggestion, name-based pin binding, override validation
+//        and I/O header synthesis (see component_mapper.hpp).
 #include "footprint/component_mapper.hpp"
 
 #include <algorithm>
@@ -30,31 +34,33 @@ using PinMap = std::map<std::string, std::uint32_t>;
     return lower(slash == std::string_view::npos ? symbol : symbol.substr(slash + 1));
 }
 
-/// A suggested footprint plus the complete pin-key -> pad mapping for it.
+/// @brief A suggested footprint plus the complete pin-key -> pad mapping for it.
 struct Suggestion {
     std::string              footprint_id;  // empty: none
     PinMap                   pin_map;
     std::vector<std::string> notes;         // become warnings
 };
 
+/// @return true if the component has a pin with this name.
 [[nodiscard]] bool has_pin(const SpiceComponent& c, std::string_view name) {
     return std::ranges::any_of(c.pins, [&](const SpicePin& p) { return p.name == name; });
 }
 
-/// pin i -> pad i (SPICE order).
+/// @brief Fallback mapping pin i -> pad i (SPICE order) for unknown pinouts.
 [[nodiscard]] PinMap by_index(const SpiceComponent& c) {
     PinMap m;
     for (const SpicePin& p : c.pins) m.emplace(pin_key(p), p.index);
     return m;
 }
 
+/// @brief Explicit name -> pad table (the normal, polarity-safe path).
 [[nodiscard]] PinMap by_name(std::initializer_list<std::pair<const char*, std::uint32_t>> names) {
     PinMap m;
     for (const auto& [n, pad] : names) m.emplace(n, pad);
     return m;
 }
 
-/// Smallest DIP that has `pins` pads, or "" if none.
+/// @brief Smallest DIP that has `pins` pads, or "" if none.
 [[nodiscard]] std::string dip_for(std::size_t pins) {
     if (pins <= 8) return "DIP-8";
     if (pins <= 14) return "DIP-14";
@@ -62,10 +68,12 @@ struct Suggestion {
     return {};
 }
 
+/// @return true for the pin names of LTspice's op-amp symbols.
 [[nodiscard]] bool is_opamp_pin(std::string_view n) {
     return n == "In+" || n == "In-" || n == "V+" || n == "V-" || n == "OUT";
 }
 
+/// @brief Unrecognised IC: smallest DIP, pins in SPICE order, plus a warning.
 [[nodiscard]] Suggestion generic_ic(const SpiceComponent& c) {
     Suggestion s;
     s.footprint_id = dip_for(c.pins.size());
@@ -80,7 +88,9 @@ struct Suggestion {
     return s;
 }
 
-/// Op-amps: LM741/TL071 (single), TL072/LM358 (dual), LM324/TL074 (quad).
+/// @brief Op-amps: LM741/TL071 (single), TL072/LM358 (dual), LM324/TL074 (quad).
+///        For multi-unit parts every unit's V+/V- pin maps to the ONE shared
+///        supply pad, which de-duplicates the supply connections.
 [[nodiscard]] Suggestion opamp(const SpiceComponent& c) {
     if (!std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
         return generic_ic(c);
@@ -129,6 +139,7 @@ struct Suggestion {
     return s;
 }
 
+/// @brief Default footprint + pin map for a component (no overrides applied).
 [[nodiscard]] Suggestion suggest(const SpiceComponent& c) {
     Suggestion s;
     if (c.pins.empty()) {
@@ -148,6 +159,8 @@ struct Suggestion {
     if (base == "cap") return set("Cap_Radial_P2.54mm", by_name({{"A", 1}, {"B", 2}}));
     if (base == "polcap") return set("Cap_Electrolytic_P2.54mm", by_name({{"+", 1}, {"-", 2}}));
     if (base == "ind") return set("Inductor_Axial_P10.16mm", by_name({{"A", 1}, {"B", 2}}));
+    // Diodes/LEDs: cathode "K" -> square pad 1, anode "A" -> pad 2, by NAME.
+    // (LTspice's own order is A = 1, K = 2: binding by index would reverse them.)
     if (base == "diode" || base == "zener") return set("Diode_Axial_P7.62mm", by_name({{"K", 1}, {"A", 2}}));
     if (base == "led") return set("LED_5mm_P2.54mm", by_name({{"K", 1}, {"A", 2}}));
     if (base == "voltage" || base == "current")
@@ -200,6 +213,7 @@ struct Suggestion {
     return s;
 }
 
+/// @brief Case-insensitive override lookup; records which keys were used.
 [[nodiscard]] const ComponentOverride* find_override(const OverrideMap& overrides, std::string_view ref,
                                                      std::set<std::string>& used) {
     for (const auto& [key, ov] : overrides) {
@@ -345,6 +359,8 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
     }
 
     // -- Perimeter headers for IOPIN nets ------------------------------------------
+    // Port order follows CircuitGraph::external_ports (file order), and refs are
+    // the next free J<n>, so the output is deterministic for a given schematic.
     std::set<NetId> exposed;
     for (const MappedComponent& m : d.components)
         if (m.is_perimeter_anchored)

@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file asc_parser.cpp
+// @brief LTspice .asc -> CircuitGraph: symbol geometry, Union-Find net
+//        reconstruction, multi-unit IC consolidation and net naming.
+//
+// Coordinates are LTspice schematic units (y down); see asc_parser.hpp for
+// the pipeline. Overall cost: O(R) to collect R records, O(W·P) worst case
+// for T-junction detection (W wires, P points; the x-sorted map prunes this
+// to the wire's x-range in practice), and near-O(1) amortised per union/find.
 #include "spice/asc_parser.hpp"
 
 #include "spice/asc_lexer.hpp"
@@ -81,6 +90,7 @@ namespace {
 // Categories
 // ---------------------------------------------------------------------------
 
+/// @brief SPICE element letter -> category (R, C, L, D, Q/M/J, U/X, V/I).
 [[nodiscard]] ComponentCategory category_from_prefix(char prefix) noexcept {
     switch (ascii_upper(prefix)) {
         case 'R': return ComponentCategory::Resistor;
@@ -98,6 +108,7 @@ namespace {
     }
 }
 
+/// @brief Heuristic for custom connector symbols ("conn", "header", "jack", "terminal").
 [[nodiscard]] bool looks_like_connector(std::string_view symbol) {
     const std::string_view base = symbol_basename(symbol);
     return icontains(base, "conn") || icontains(base, "header") || icontains(base, "jack") ||
@@ -119,6 +130,8 @@ namespace {
     return d;
 }
 
+/// @brief The built-in table, created once (thread-safe static init).
+///        Offsets are in the symbol's own frame at R0, y down, as in the .asy files.
 [[nodiscard]] const std::vector<SymbolDef>& builtin_symbols() {
     using C = ComponentCategory;
     static const std::vector<SymbolDef> table = [] {
@@ -155,8 +168,14 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Disjoint-Set (Union-Find) with path halving + union by rank
+//
+// Every point of interest (wire end, pin, flag, IOPIN) is one element. Two
+// elements are united whenever the schematic says they touch; at the end
+// each set is one electrical net, identified by its root. With both
+// optimisations every find/unite is O(α(n)) amortised — effectively O(1).
 // ---------------------------------------------------------------------------
 
+/// @brief Union-Find over dense uint32 ids. Memory O(n).
 class DisjointSet {
 public:
     std::uint32_t add() {
@@ -186,7 +205,9 @@ private:
     std::vector<std::uint8_t>  rank_;
 };
 
-/// True if p lies on the closed segment [a, b] (any direction, exact integers).
+/// @brief True if p lies on the closed segment [a, b] (any direction, exact
+///        integers): the cross product is 0 (collinear) and p is inside the
+///        segment's bounding box. int64 avoids overflow of the products.
 [[nodiscard]] bool on_segment(SchPoint a, SchPoint b, SchPoint p) noexcept {
     const std::int64_t abx = std::int64_t{b.x} - a.x, aby = std::int64_t{b.y} - a.y;
     const std::int64_t apx = std::int64_t{p.x} - a.x, apy = std::int64_t{p.y} - a.y;
@@ -220,10 +241,13 @@ struct WorkComponent {
     std::size_t                line = 0;
 };
 
+/// @brief One parse of one schematic; fills the CircuitGraph passed in.
 class Parser {
 public:
+    /// @param opt Options (symbol search paths). @param g Output graph.
     Parser(const AscParseOptions& opt, CircuitGraph& g) : opt_{opt}, g_{g} {}
 
+    /// @brief Runs all stages in order (each depends on the previous one).
     void run(std::string_view raw) {
         const DecodedText text = decode_asc_bytes(raw);
         const std::vector<AscRecord> recs = lex_asc(text.utf8);
@@ -248,6 +272,8 @@ private:
         return SchPoint{*x, *y};
     }
 
+    /// @brief Stage 1: records -> raw wires/flags/IOPINs/symbols/directives.
+    ///        SYMATTR lines attach to the most recent SYMBOL.
     void collect(const std::vector<AscRecord>& recs) {
         RawSymbol* current = nullptr;
         for (const AscRecord& r : recs) {
@@ -326,6 +352,7 @@ private:
         }
     }
 
+    /// @brief Splits a '!' TEXT into directives; records .subckt names.
     void add_directives(std::string_view text) {
         // LTspice stores multi-line directives with a literal "\n".
         while (true) {
@@ -346,6 +373,8 @@ private:
 
     // -- 2. symbols -> components ---------------------------------------------
 
+    /// @brief Symbol geometry: a .asy from the search paths first, else the
+    ///        built-in table. Cached per symbol name. @return nullptr if unknown.
     const SymbolDef* resolve_symbol(const std::string& symbol) {
         const std::string key = to_lower(symbol);
         if (auto it = symbol_cache_.find(key); it != symbol_cache_.end())
@@ -372,6 +401,9 @@ private:
         return it->second ? &*it->second : nullptr;
     }
 
+    /// @brief Union-Find element for a schematic point; coincident points
+    ///        share one element, so pin-on-pin and flag-on-pin contacts connect
+    ///        automatically. O(log P).
     std::uint32_t node_at(SchPoint p) {
         if (auto it = nodes_.find(p); it != nodes_.end()) return it->second;
         const std::uint32_t id = dsu_.add();
@@ -379,6 +411,8 @@ private:
         return id;
     }
 
+    /// @brief Stage 2: symbols -> components with transformed absolute pin
+    ///        positions, category and footprint confidence.
     void build_components() {
         std::size_t anon = 0;
         for (const RawSymbol& s : symbols_) {
@@ -439,12 +473,21 @@ private:
 
     // -- 3. connectivity ----------------------------------------------------
 
+    /// @brief Stage 3: Union-Find net reconstruction.
+    ///   (a) a wire connects its two endpoints;
+    ///   (b) T-junctions: any point lying strictly inside a wire (another
+    ///       wire's end, a pin, a flag) joins that wire — LTspice draws a dot
+    ///       there, but the .asc does not always split the wire;
+    ///   (c) flags with the same name are one net even when drawn apart.
     void connect() {
+        // (a) Endpoints. Points that coincide already share an element.
         for (const RawWire& w : wires_) dsu_.unite(node_at(w.a), node_at(w.b));
         for (const RawFlag& f : flags_) (void)node_at(f.pos);
         for (const RawIoPin& p : iopins_) (void)node_at(p.pos);
 
-        // T-junctions: any registered point lying on a wire joins that wire.
+        // (b) T-junctions: any registered point lying on a wire joins that wire.
+        //     All points must be registered first (pins in stage 2, flags and
+        //     IOPINs just above) so none is missed.
         for (const RawWire& w : wires_) {
             // nodes_ is ordered by (x, y): only scan the wire's x range.
             const std::uint32_t wn = node_at(w.a);
@@ -455,7 +498,8 @@ private:
             }
         }
 
-        // Same-name flags are the same net anywhere on the sheet.
+        // (c) Same-name flags are the same net anywhere on the sheet. Names are
+        //     case-insensitive in SPICE, and "0"/"GND" both mean ground.
         std::map<std::string, std::uint32_t> by_name;
         for (const RawFlag& f : flags_) {
             const std::string key = is_ground_name(f.name) ? std::string{kGroundNetName} : to_lower(f.name);
@@ -467,7 +511,8 @@ private:
 
     // -- 4. multi-unit consolidation ------------------------------------------
 
-    /// "U1A" -> "U1" if the ref looks like a unit of a multi-unit IC.
+    /// @brief "U1A" -> "U1" if the ref looks like a unit of a multi-unit IC:
+    ///        ends in <digit><letter>, and is an IC or starts with U/X.
     static std::optional<std::string> unit_base(const SpiceComponent& c) {
         const std::string& r = c.ref;
         if (r.size() < 3 || !is_alpha(r.back()) || !is_digit(r[r.size() - 2])) return std::nullopt;
@@ -476,6 +521,16 @@ private:
         return r.substr(0, r.size() - 1);
     }
 
+    /// @brief Stage 4: multi-unit IC consolidation.
+    ///
+    /// LTspice draws each op-amp of a dual package as its own symbol (U1A,
+    /// U1B), but they share one physical package. Units with the same base
+    /// designator (≥ 2 of them) are merged into one component: pins are
+    /// concatenated in unit order (A, B, ...), tagged with their unit letter
+    /// and renumbered 1..N. Each pin keeps its own Union-Find element, so the
+    /// supply pins of all units (each wired to VCC/VEE) still land on the
+    /// right nets; check_unit_power_pins() later warns if they disagree.
+    /// Runs BEFORE net building, so nets reference the merged designator.
     void consolidate_units() {
         std::map<std::string, std::vector<std::size_t>> groups;  // lower(base) -> indices
         for (std::size_t i = 0; i < work_.size(); ++i)
@@ -548,6 +603,9 @@ private:
 
     // -- 5. nets ----------------------------------------------------------------
 
+    /// @brief Stage 5: one LogicalNet per Union-Find root that has pins.
+    ///        Names: the FLAG label (ground wins on conflict), else N001...,
+    ///        or NC_01... for a single unlabeled pin. Then IOPIN marking.
     void build_nets() {
         // Labels per connected set.
         std::map<std::uint32_t, std::string> label_of;
@@ -641,7 +699,8 @@ private:
         for (WorkComponent& w : work_) g_.components.push_back(std::move(w.comp));
     }
 
-    /// Supply pins repeated on every unit of a package must agree.
+    /// @brief Stage 6: supply pins (names starting with 'V') repeated on every
+    ///        unit of a package must agree; otherwise warn.
     void check_unit_power_pins() {
         for (const SpiceComponent& c : g_.components) {
             if (c.unit_refs.empty()) continue;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Logical circuit graph extracted from an LTspice schematic (.asc).
+// @file circuit_graph.hpp
+// @brief Logical circuit graph extracted from an LTspice schematic (.asc).
 //
 // This is the output of Phase 1 of the LTspice-to-PCB pipeline: a purely
 // logical netlist (components, pins, nets) with no physical footprint data
@@ -8,7 +9,14 @@
 // the student in a GUI table when `confidence == NeedsReview`) and every
 // external-I/O net to a 2.54 mm perimeter header.
 //
-// Coordinates are LTspice schematic units (integers, y grows downwards).
+// Units & coordinate conventions
+//   LTspice schematic units (integers; the standard symbol grid is 16 units),
+//   y grows DOWNWARDS (screen convention) — unlike the board model (nm, y up).
+//   Nothing in this graph is physical yet.
+//
+// Callers / dependencies
+//   Produced by spice/asc_parser; consumed by footprint/component_mapper and
+//   the future GUI review table. Depends on model/types.hpp (StrongId).
 #pragma once
 
 #include "model/types.hpp"
@@ -27,6 +35,7 @@ namespace pcb::spice {
 // Enumerations
 // ---------------------------------------------------------------------------
 
+/// @brief Electrical role of a component; drives footprint suggestion.
 enum class ComponentCategory : std::uint8_t {
     Resistor,
     Capacitor,
@@ -51,6 +60,7 @@ enum class Orientation : std::uint8_t { R0, R90, R180, R270, M0, M90, M180, M270
 /// Direction of an IOPIN port.
 enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
 
+/// @return Stable display name of the category.
 [[nodiscard]] constexpr std::string_view to_string(ComponentCategory c) noexcept {
     switch (c) {
         case ComponentCategory::Resistor:           return "Resistor";
@@ -67,10 +77,12 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
     return "?";
 }
 
+/// @return "AutoMatched" or "NeedsReview".
 [[nodiscard]] constexpr std::string_view to_string(FootprintConfidence c) noexcept {
     return c == FootprintConfidence::AutoMatched ? "AutoMatched" : "NeedsReview";
 }
 
+/// @return The LTspice spelling ("R90", "M180", ...).
 [[nodiscard]] constexpr std::string_view to_string(Orientation o) noexcept {
     switch (o) {
         case Orientation::R0:   return "R0";
@@ -85,6 +97,7 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
     return "?";
 }
 
+/// @return The LTspice spelling ("In", "Out", "BiDir").
 [[nodiscard]] constexpr std::string_view to_string(PortDirection d) noexcept {
     switch (d) {
         case PortDirection::Input:         return "In";
@@ -94,7 +107,7 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
     return "?";
 }
 
-/// Footprint confidence for a component whose symbol was recognized.
+/// @brief Footprint confidence for a component whose symbol was recognized.
 /// Standard THT passives and power sources/connectors are auto-matched;
 /// active parts (ICs, transistors) always need the student's confirmation.
 [[nodiscard]] constexpr FootprintConfidence default_confidence(ComponentCategory c) noexcept {
@@ -115,7 +128,7 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
     return FootprintConfidence::NeedsReview;
 }
 
-/// Power sources and connectors leave the board: they become headers.
+/// @brief Power sources and connectors leave the board: they become headers.
 [[nodiscard]] constexpr bool is_external_category(ComponentCategory c) noexcept {
     return c == ComponentCategory::PowerSource || c == ComponentCategory::Connector;
 }
@@ -124,10 +137,12 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
 // Small helpers (SPICE names are case-insensitive)
 // ---------------------------------------------------------------------------
 
+/// @brief ASCII-only tolower (locale-independent, constexpr).
 [[nodiscard]] constexpr char ascii_lower(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
+/// @brief ASCII case-insensitive equality (SPICE names ignore case). O(n).
 [[nodiscard]] constexpr bool iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); ++i)
@@ -138,7 +153,7 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
 /// Canonical SPICE ground net name.
 inline constexpr std::string_view kGroundNetName = "0";
 
-/// "0" and "GND" (any case) are the ground net.
+/// @brief "0" and "GND" (any case) are the ground net.
 [[nodiscard]] constexpr bool is_ground_name(std::string_view name) noexcept {
     return name == "0" || iequals(name, "GND");
 }
@@ -148,17 +163,17 @@ inline constexpr std::string_view kGroundNetName = "0";
 // ---------------------------------------------------------------------------
 
 struct SpiceNetTag {};
-/// Index into CircuitGraph::nets. Distinct from the board-level pcb::NetId.
+/// @brief Index into CircuitGraph::nets. Distinct from the board-level pcb::NetId.
 using NetId = StrongId<SpiceNetTag>;
 
-/// Point in LTspice schematic coordinates.
+/// @brief Point in LTspice schematic coordinates (y down).
 struct SchPoint {
     std::int32_t x = 0;
     std::int32_t y = 0;
     friend constexpr auto operator<=>(const SchPoint&, const SchPoint&) noexcept = default;
 };
 
-/// Pin of a specific component, as listed in a net.
+/// @brief Pin of a specific component, as listed in a net.
 struct PinRef {
     std::string   component_ref;  ///< e.g. "R1", "U1"
     std::uint32_t pin_index = 0;  ///< SpicePin::index (1-based)
@@ -169,6 +184,7 @@ struct PinRef {
 // Graph entities
 // ---------------------------------------------------------------------------
 
+/// @brief One terminal of a schematic component.
 struct SpicePin {
     std::uint32_t index = 0;     ///< 1-based position in SpiceComponent::pins (SPICE order)
     std::string   name;          ///< pin name, e.g. "A", "In+", "C"
@@ -179,6 +195,7 @@ struct SpicePin {
     NetId         net;           ///< index into CircuitGraph::nets
 };
 
+/// @brief One physical schematic component (multi-unit ICs already merged).
 struct SpiceComponent {
     std::string              ref;     ///< reference designator, e.g. "R1"
     std::string              symbol;  ///< LTspice symbol name as written, e.g. "res", "Opamps\\opamp2"
@@ -191,7 +208,8 @@ struct SpiceComponent {
     std::vector<std::string> unit_refs;  ///< source units if consolidated ("U1A", "U1B"), else empty
     std::vector<SpicePin>    pins;
 
-    /// First pin with this name (and unit, if given). nullptr if none.
+    /// @brief First pin with this name (and unit, if given). O(pins).
+    /// @return The pin, or nullptr if none.
     [[nodiscard]] const SpicePin* find_pin(std::string_view pin_name,
                                            std::string_view unit = {}) const noexcept {
         for (const SpicePin& p : pins)
@@ -200,6 +218,7 @@ struct SpiceComponent {
     }
 };
 
+/// @brief One electrical node of the schematic.
 struct LogicalNet {
     NetId               id;
     std::string         name;
@@ -209,19 +228,20 @@ struct LogicalNet {
     std::vector<PinRef> pins;                    ///< sorted
 };
 
-/// An IOPIN: a terminal that must reach a perimeter header on the PCB.
+/// @brief An IOPIN: a terminal that must reach a perimeter header on the PCB.
 struct ExternalPort {
     std::string   net_name;
     PortDirection direction = PortDirection::BiDirectional;
     SchPoint      position;
 };
 
-/// Non-fatal diagnostic. line == 0 when not tied to a specific source line.
+/// @brief Non-fatal diagnostic. line == 0 when not tied to a specific source line.
 struct ParseWarning {
     std::size_t line = 0;
     std::string message;
 };
 
+/// @brief The complete logical netlist of one schematic sheet.
 struct CircuitGraph {
     std::vector<SpiceComponent> components;
     std::vector<LogicalNet>     nets;
@@ -230,20 +250,22 @@ struct CircuitGraph {
     std::vector<std::string>    subcircuit_names;  ///< names defined by .subckt directives
     std::vector<ParseWarning>   warnings;
 
+    /// @brief Case-insensitive lookup by designator. O(components).
     [[nodiscard]] const SpiceComponent* find_component(std::string_view ref) const noexcept {
         auto it = std::ranges::find_if(components,
                                        [&](const SpiceComponent& c) { return iequals(c.ref, ref); });
         return it == components.end() ? nullptr : &*it;
     }
-    /// Lookup by name (case-insensitive); "GND" finds the ground net "0".
+    /// @brief Lookup by name (case-insensitive); "GND" finds the ground net "0". O(nets).
     [[nodiscard]] const LogicalNet* find_net(std::string_view name) const noexcept {
         const std::string_view key = is_ground_name(name) ? kGroundNetName : name;
         auto it = std::ranges::find_if(nets, [&](const LogicalNet& n) { return iequals(n.name, key); });
         return it == nets.end() ? nullptr : &*it;
     }
+    /// @brief O(1) access by id. @throws std::out_of_range for a bad id.
     [[nodiscard]] const LogicalNet& net(NetId id) const { return nets.at(id.index()); }
 
-    /// Net name of a component pin, or empty if either does not exist.
+    /// @return Net name of a component pin, or empty if either does not exist.
     [[nodiscard]] std::string_view net_of(std::string_view ref, std::string_view pin_name,
                                           std::string_view unit = {}) const noexcept {
         const SpiceComponent* c = find_component(ref);

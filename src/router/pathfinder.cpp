@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file pathfinder.cpp
+// @brief Negotiated-congestion loop and per-net tree growth (see pathfinder.hpp).
 #include "router/pathfinder.hpp"
 
 #include <algorithm>
@@ -23,7 +26,10 @@ PathFinder::PathFinder(const Board& board, grid::RoutingGrid& rg, PathFinderOpti
 }
 
 // ---------------------------------------------------------------------------
-// Δρομολόγηση ενός net: δέντρο που μεγαλώνει με multi-source A*
+// Routing one net: a tree grown by multi-source A*.
+// Sources = every cell already in the tree, targets = cells of unconnected
+// pins; each search attaches the cheapest-to-reach pin (Prim-like Steiner
+// approximation).
 // ---------------------------------------------------------------------------
 
 bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
@@ -73,6 +79,9 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
 
 // ---------------------------------------------------------------------------
 // Negotiated congestion loop
+// Present cost: p_fac grows geometrically per iteration (present_growth), so
+// sharing becomes ever less acceptable. History cost: permanent, compounding
+// penalty on cells that remain contested. Only conflicting nets are ripped up.
 // ---------------------------------------------------------------------------
 
 RouteResult PathFinder::run() {

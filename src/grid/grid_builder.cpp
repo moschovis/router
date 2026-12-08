@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file grid_builder.cpp
+// @brief Board -> RoutingGrid rasterisation: edge keepout mask, pad clearance
+//        dilation, via exclusion zones and pad access nodes. See
+//        grid_builder.hpp for the geometry and the marking rules.
 #include "grid/grid_builder.hpp"
 
 #include <algorithm>
@@ -10,11 +15,11 @@ namespace pcb::grid {
 
 namespace {
 
-/// ⌈a/2⌉ για a ≥ 0.
+/// @brief ⌈a/2⌉ for a ≥ 0 (half a width, rounded to the safe side).
 constexpr Coord half_up(Coord a) noexcept { return a / 2 + a % 2; }
 
-/// dist² σημείου–τμήματος (double: οι τιμές φτάνουν ~10¹⁸ nm², το σφάλμα είναι
-/// της τάξης του 10⁻⁴ nm και δεν επηρεάζει τη σύγκριση με το m²).
+/// @brief Squared point–segment distance. double is used because values reach
+///        ~10¹⁸ nm²; the error is ~10⁻⁴ nm and cannot flip the comparison with m².
 double seg_dist2(double px, double py, Point a, Point b) noexcept {
     const double ax = double(a.x), ay = double(a.y);
     const double dx = double(b.x) - ax, dy = double(b.y) - ay;
@@ -25,7 +30,8 @@ double seg_dist2(double px, double py, Point a, Point b) noexcept {
     return qx * qx + qy * qy;
 }
 
-/// 1 για κάθε κόμβο (x, y) εκτός του πολυγώνου ή σε απόσταση < m από πλευρά του.
+/// @brief Edge keepout mask: 1 for every node (x, y) outside the polygon or
+///        closer than m to one of its edges. O(W·H·E) for E edges.
 std::vector<std::uint8_t> keepout_mask(const GridTransform& xf, Wide w, Wide h,
                                        const std::vector<Point>& poly, Coord m) {
     std::vector<std::uint8_t> mask(static_cast<std::size_t>(w * h), 0);
@@ -65,6 +71,7 @@ std::vector<std::uint8_t> keepout_mask(const GridTransform& xf, Wide w, Wide h,
     return mask;
 }
 
+/// @brief Intersects an index range with the grid bounds.
 CellRange clamp(CellRange r, const Grid3D& g) noexcept {
     r.x0 = std::max<Wide>(r.x0, 0);
     r.y0 = std::max<Wide>(r.y0, 0);
@@ -77,7 +84,8 @@ GridPos at(Wide x, Wide y, std::size_t layer) noexcept {
     return {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), LayerId::from_index(layer)};
 }
 
-/// Τι γράφεται σε έναν κόμβο. `core` = πάνω στον χαλκό του pad.
+/// @brief Applies the marking rules to one node. `core` = on the pad's copper.
+///        A second, different net turns the node into an Obstacle.
 void mark(GridCell& c, NetId net, bool core) noexcept {
     if (!net.valid()) {  // pad χωρίς net: σκέτο εμπόδιο
         c.set(CellFlag::Obstacle);
@@ -88,7 +96,11 @@ void mark(GridCell& c, NetId net, bool core) noexcept {
     else if (c.owner != net) c.set(CellFlag::Obstacle);  // δύο nets διεκδικούν τον κόμβο
 }
 
-/// Καλεί fn(x, y) για κάθε κόμβο με κέντρο μέσα στο σχήμα ⊕ e (κλειστό).
+/// @brief Calls fn(x, y) for every node whose centre is inside shape ⊕ e
+///        (closed). Rectangles: the box inflated by e (a conservative
+///        superset of the true round-cornered dilation). Circles: radius
+///        r + e (+ chord margin when e > 0), scanned row by row with the exact
+///        integer span |dx| ≤ ⌊√(R² − dy²)⌋. O(area / step²).
 template <typename Fn>
 void for_each_covered(const GridTransform& xf, const Grid3D& g, const PadShape& shape,
                       Coord e, Fn&& fn) {

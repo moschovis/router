@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file footprint_db.cpp
+// @brief Built-in THT footprint definitions, rotation and pad-growth rules.
+//
+// All pad positions are integer multiples of 2.54 mm (or 5.08 mm), written
+// as k * P with P = 2'540'000 nm, so no decimal-to-binary rounding can creep
+// in. Body outlines are approximate courtyards from mm constants.
 #include "footprint/footprint_db.hpp"
 
 #include <algorithm>
@@ -17,6 +24,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
            std::equal(a.begin(), a.end(), b.begin(), [&](char x, char y) { return lower(x) == lower(y); });
 }
 
+/// @brief Plated round pad shorthand.
 [[nodiscard]] PadDef pad(std::uint32_t pin, std::string name, Coord x, Coord y, Coord drill, Coord dia,
                          bool square = false) {
     return PadDef{pin, std::move(name), Point{x, y}, drill, dia, square, true};
@@ -27,7 +35,8 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     return Box::from_corners(Point{mm(x0), mm(y0)}, Point{mm(x1), mm(y1)});
 }
 
-/// Two-pad part with pad 2 at (pitch, 0).
+/// @brief Two-pad part with pad 2 at (pitch, 0). For polarised parts pass the
+///        pin names in KiCad order (pad 1 first: "K" for diodes, "+" for caps).
 [[nodiscard]] FootprintDef two_pin(std::string id, std::string kicad, Coord pitch, Coord drill, Coord dia,
                                    Box body, std::string n1 = "1", std::string n2 = "2",
                                    bool pin1_square = false) {
@@ -39,7 +48,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     return f;
 }
 
-/// Three pads in a row at 2.54 mm (TO-92 / TO-220).
+/// @brief Three pads in a row at 2.54 mm (TO-92 / TO-220); pad 1 square.
 [[nodiscard]] FootprintDef inline3(std::string id, std::string kicad, Coord drill, Coord dia, Box body) {
     FootprintDef f;
     f.id = std::move(id);
@@ -50,6 +59,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     return f;
 }
 
+/// @brief Phoenix MKDS-style terminal block, n positions at 5.08 mm, perimeter-anchored.
 [[nodiscard]] FootprintDef screw_terminal(int n) {
     const Coord pitch = mm(5.08);
     FootprintDef f;
@@ -64,6 +74,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     return f;
 }
 
+/// @brief M3 mounting hole: 3.2 mm non-plated drill, 6 mm round keepout, no copper.
 [[nodiscard]] FootprintDef mounting_hole_m3() {
     FootprintDef f;
     f.id = "MountingHole_M3";
@@ -77,6 +88,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     return f;
 }
 
+/// @brief Builds the whole library (called once by builtin_footprints()).
 [[nodiscard]] std::vector<FootprintDef> make_builtins() {
     const Coord d08 = mm(0.80), p16 = mm(1.60);
     std::vector<FootprintDef> v;
@@ -91,6 +103,8 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     v.push_back(two_pin("Inductor_Axial_P10.16mm",
                         "Inductor_THT:L_Axial_L5.3mm_D2.2mm_P10.16mm_Horizontal_Vishay_IM-1", 4 * P, d08, p16,
                         box_mm(2.43, -1.10, 7.73, 1.10)));
+    // Diode/LED polarity: pad 1 (square) = cathode "K", pad 2 = anode "A",
+    // matching the cathode band / flat side on the KiCad silkscreen.
     v.push_back(two_pin("Diode_Axial_P7.62mm", "Diode_THT:D_DO-35_SOD27_P7.62mm_Horizontal", 3 * P, d08, p16,
                         box_mm(1.81, -1.00, 5.81, 1.00), "K", "A", true));
 
@@ -224,6 +238,8 @@ const FootprintDef* find_footprint(std::string_view id) noexcept {
 // Pads vs. rules
 // ---------------------------------------------------------------------------
 
+// Growth cap: two neighbours of diameter D at pitch p leave a gap p − D, which
+// must stay ≥ clearance, so D ≤ p − clearance (2.14 mm for LabDIY at 2.54 mm).
 Coord effective_pad_diameter(const PadDef& pad, const DesignRules& rules, Coord neighbour_pitch) noexcept {
     if (!pad.plated) return pad.diameter;
     const Coord cap = neighbour_pitch - rules.clearance;  // largest legal diameter between neighbours

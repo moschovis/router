@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file pipeline.cpp
+// @brief Implementation of run_pipeline(): parse, build grid, route,
+//        optimize, export — timing each phase (see pipeline.hpp).
 #include "app/pipeline.hpp"
 
 #include "dsn/dsn_parser.hpp"
@@ -12,6 +16,7 @@ namespace pcb::app {
 
 namespace {
 using Clock = std::chrono::steady_clock;
+/// @return Milliseconds elapsed since t0 (monotonic clock).
 double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }

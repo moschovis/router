@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Phase 2B: LTspice logical components -> physical THT footprints.
+// @file component_mapper.hpp
+// @brief Phase 2B: LTspice logical components -> physical THT footprints.
 //
 // The mapper turns every spice::SpiceComponent into a MappedComponent: a
 // suggested FootprintDef plus a pad-number -> net binding. Pins are always
@@ -15,6 +16,16 @@
 // External I/O: nets of IOPIN ports that are not already reachable through a
 // power-source header get synthesized perimeter pin headers (J<n>, at most 8
 // pins each), labelled with the net names.
+//
+// Diode polarity rule (why names, not indices): LTspice's diode/LED symbols
+// list the anode first (A = pin 1, K = pin 2), KiCad's footprints put the
+// cathode on square pad 1. Binding by index would solder every diode in
+// backwards; binding "K" -> pad 1 and "A" -> pad 2 matches the cathode band.
+//
+// Units: none of its own (footprints are in nm, nets are logical).
+// Callers / dependencies
+//   future placer + GUI review table. Depends on spice/circuit_graph and
+//   footprint/footprint_db.
 #pragma once
 
 #include "footprint/footprint_db.hpp"
@@ -42,12 +53,14 @@ struct ComponentOverride {
     std::map<std::string, std::uint32_t> pin_to_pad;
 };
 
-/// Keyed by reference designator (matched case-insensitively).
+/// @brief Overrides keyed by reference designator (matched case-insensitively).
 using OverrideMap = std::map<std::string, ComponentOverride, std::less<>>;
 
-/// Key used in ComponentOverride::pin_to_pad / MappedComponent::pin_to_pad.
+/// @brief Key used in ComponentOverride::pin_to_pad / MappedComponent::pin_to_pad:
+///        the pin name, or "<unit>:<name>" for pins of merged multi-unit ICs.
 [[nodiscard]] std::string pin_key(const spice::SpicePin& pin);
 
+/// @brief One physical part: footprint suggestion, pad-to-net binding, review state.
 struct MappedComponent {
     std::string ref;
     std::string value;
@@ -66,32 +79,45 @@ struct MappedComponent {
     std::map<std::string, std::uint32_t>  pin_to_pad;  ///< pin key -> pad actually used
     std::map<std::uint32_t, std::string>  pad_labels;  ///< per-pad silkscreen text (headers)
 
+    /// @return true if a footprint has been chosen.
     [[nodiscard]] bool is_resolved() const noexcept { return footprint.has_value(); }
-    /// invalid() if the pad is unbound (not connected).
+    /// @return The pad's net, or invalid() if the pad is unbound (not connected).
     [[nodiscard]] spice::NetId net_of_pad(std::uint32_t pad) const noexcept {
         auto it = pad_nets.find(pad);
         return it == pad_nets.end() ? spice::NetId::invalid() : it->second;
     }
 };
 
+/// @brief A mapping diagnostic, tagged with the component it concerns.
 struct MapWarning {
     std::string ref;  ///< component concerned, empty if global
     std::string message;
 };
 
+/// @brief The mapped board-to-be: all parts plus diagnostics.
 struct MappedDesign {
     std::vector<MappedComponent> components;
     std::vector<MapWarning>      warnings;
 
+    /// @brief The review lock: true while any part is NeedsReview. O(n).
     [[nodiscard]] bool has_unconfirmed_components() const noexcept;
+    /// @return Designators still needing review, in component order. O(n).
     [[nodiscard]] std::vector<std::string> unconfirmed_refs() const;
+    /// @return Part by designator (case-insensitive), or nullptr. O(n).
     [[nodiscard]] const MappedComponent* find(std::string_view ref) const noexcept;
 };
 
+/// @brief "REF: VALUE", or "REF" when the value is empty.
 [[nodiscard]] std::string make_silkscreen_label(std::string_view ref, std::string_view value);
 
+/// @brief Stateless mapper; map() is a pure function of its inputs (deterministic).
 class ComponentMapper {
 public:
+    /// @brief Maps every component and synthesizes I/O headers.
+    /// @param graph     Phase 1 netlist.
+    /// @param overrides GUI decisions; presence confirms a component.
+    /// @return The mapped design. O(components · pins + overrides).
+    /// @note Never throws on bad overrides: they become warnings and keep the lock.
     [[nodiscard]] MappedDesign map(const spice::CircuitGraph& graph,
                                    const OverrideMap& overrides = {}) const;
 };

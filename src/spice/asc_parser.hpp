@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// LTspice .asc schematic parser: builds a logical CircuitGraph.
+// @file asc_parser.hpp
+// @brief LTspice .asc schematic parser: builds a logical CircuitGraph.
+//
+// Units: LTspice schematic units, y down. Callers: footprint/component_mapper
+// pipeline, tests, the future GUI. Depends on asc_lexer and circuit_graph.
 //
 // Pipeline:
 //  1. decode + lex (asc_lexer.hpp)
@@ -34,11 +38,13 @@
 
 namespace pcb::spice {
 
+/// @brief Fatal parse error (only for unreadable files).
 class AscError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
+/// @brief Parser options.
 struct AscParseOptions {
     /// Directories searched for "<symbol>.asy" (both the full relative path
     /// such as "Opamps/opamp2.asy" and the bare file name). A .asy found here
@@ -46,12 +52,15 @@ struct AscParseOptions {
     std::vector<std::filesystem::path> symbol_search_paths;
 };
 
-/// Parses .asc contents. Accepts raw bytes in any supported encoding
-/// (ASCII/UTF-8, UTF-16LE/BE with or without BOM, Windows-1252).
+/// @brief Parses .asc contents. Accepts raw bytes in any supported encoding
+///        (ASCII/UTF-8, UTF-16LE/BE with or without BOM, Windows-1252).
+/// @param raw_bytes File contents. @param options Symbol search paths.
+/// @return The graph; problems are reported in CircuitGraph::warnings.
 [[nodiscard]] CircuitGraph parse_asc(std::string_view raw_bytes, const AscParseOptions& options = {});
 
-/// Reads and parses a .asc file. The file's own directory is appended to the
-/// symbol search paths. Throws AscError if the file cannot be read.
+/// @brief Reads and parses a .asc file. The file's own directory is appended
+///        to the symbol search paths.
+/// @throws AscError if the file cannot be read.
 [[nodiscard]] CircuitGraph parse_asc_file(const std::filesystem::path& path,
                                           AscParseOptions options = {});
 
@@ -59,11 +68,13 @@ struct AscParseOptions {
 // Symbol geometry (exposed for tests and later phases)
 // ---------------------------------------------------------------------------
 
+/// @brief One pin of a symbol definition.
 struct SymbolPinDef {
     std::string name;
     SchPoint    offset;  ///< in the symbol's own frame (R0)
 };
 
+/// @brief Pin geometry and category of one LTspice symbol.
 struct SymbolDef {
     std::string               name;      ///< lower-case base name, e.g. "opamp2"
     ComponentCategory         category = ComponentCategory::Unknown;
@@ -72,17 +83,22 @@ struct SymbolDef {
     bool                      builtin = false;
 };
 
-/// Built-in definition for a standard LTspice symbol. Accepts library paths
+/// @brief Built-in definition for a standard LTspice symbol. Accepts library paths
 /// ("Opamps\\opamp2") and is case-insensitive. nullptr if unknown.
+/// @return The definition, or nullptr if unknown.
 [[nodiscard]] const SymbolDef* find_builtin_symbol(std::string_view symbol_name) noexcept;
 
-/// Parses a .asy file (raw bytes). Pins are ordered by their SpiceOrder
-/// attribute (file order if absent). Returns nullopt if it defines no pins.
+/// @brief Parses a .asy file (raw bytes). Pins are ordered by their SpiceOrder
+///        attribute (file order if absent).
+/// @return The definition, or nullopt if it defines no pins.
 [[nodiscard]] std::optional<SymbolDef> parse_asy(std::string_view raw_bytes, std::string_view name);
 
+/// @brief "R0".."R270", "M0".."M270" (case-insensitive). @return nullopt otherwise.
 [[nodiscard]] std::optional<Orientation> parse_orientation(std::string_view text) noexcept;
 
-/// Maps a symbol-local offset to the schematic frame (before translation).
+/// @brief Maps a symbol-local offset to the schematic frame (before translation).
+///        Rn rotates clockwise on screen (y down): R90 maps (x, y) -> (-y, x).
+///        Mn mirrors x first, then rotates. Exact (swap/negate only).
 [[nodiscard]] constexpr SchPoint transform_offset(SchPoint p, Orientation o) noexcept {
     switch (o) {
         case Orientation::R0:   return {p.x, p.y};

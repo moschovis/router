@@ -1,22 +1,34 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// PathFinder: negotiated congestion routing (McMurchie & Ebeling 1995).
+// @file pathfinder.hpp
+// @brief PathFinder: negotiated-congestion routing (McMurchie & Ebeling 1995).
 //
-// ─── Βρόχος ──────────────────────────────────────────────────────────────────
-//   iteration 1: δρομολόγηση όλων των nets· επιτρέπονται conflicts, με κόστος
-//                present congestion.
-//   όσο υπάρχουν conflicts και iteration < max:
-//     • history_cost ← history_cost · history_growth + history_increment στους
-//       κόμβους σε conflict (γεωμετρική συσσώρευση: κόμβοι που μένουν σε
-//       conflict ακριβαίνουν γρήγορα, ώστε δύο nets να μην ανταλλάσσουν το ίδιο
-//       conflict σε διαδοχικά iterations)
+// Problem solved
+//   Routing nets one after another is order-dependent: an early net can wall
+//   off a later one. PathFinder instead lets nets share resources at first
+//   and then makes contested cells progressively more expensive, so nets
+//   "negotiate" until every cell (with its clearance halo) has one owner.
+//
+// ─── Loop ────────────────────────────────────────────────────────────────────
+//   iteration 1: route all nets; conflicts are allowed, priced by present
+//                congestion.
+//   while conflicts remain and iteration < max:
+//     • history_cost <- history_cost · history_growth + history_increment on
+//       the conflicting nodes (geometric accumulation: nodes that stay in
+//       conflict get expensive quickly, so two nets do not swap the same
+//       conflict back and forth in consecutive iterations)
 //     • present_factor *= present_growth
-//     • rip-up των nets με conflict και reroute τους
+//     • rip up the conflicting nets and reroute them
 //
 // ─── Conflict ────────────────────────────────────────────────────────────────
-// Conflict = κόμβος ενός net μέσα στο clearance halo άλλου net (βλ. Occupancy):
-// track–track, track–via και via–via αποστάσεις ελέγχονται όλες. Η απόσταση
-// από pads την εξασφαλίζει ήδη το GridBuilder (owner / ViaForbidden).
+// Conflict = a node of one net inside another net's clearance halo (see
+// Occupancy): track–track, track–via and via–via distances are all checked.
+// Clearance to pads is already guaranteed by GridBuilder (owner / ViaForbidden).
+//
+// Units & conventions: grid cells; costs as in astar.hpp.
+//
+// Callers / dependencies
+//   app/pipeline, tests. Uses AStar, Occupancy, RoutingGrid, Board.
 #pragma once
 
 #include "grid/grid_builder.hpp"
@@ -31,43 +43,55 @@
 
 namespace pcb::router {
 
+/// @brief Tuning of the negotiation schedule.
 struct PathFinderOptions {
     int           max_iterations    = 50;
-    /// present_factor στο 1ο iteration. Υψηλό (4): ήδη από την 1η δρομολόγηση τα
-    /// nets αποφεύγουν τα halos των προηγούμενων, οπότε τα conflicts του 1ου
-    /// iteration είναι λίγα (sample.dsn: 2 αντί 5–6 iterations). Η κοινή χρήση
-    /// κελιών μένει επιτρεπτή, άρα η διαπραγμάτευση λειτουργεί όπως πριν.
+    /// present_factor in iteration 1. High (4): already in the first pass nets
+    /// avoid the halos of earlier ones, so iteration 1 has few conflicts
+    /// (sample.dsn: 2 instead of 5–6 iterations). Sharing cells stays allowed,
+    /// so the negotiation works as before.
     float         present_initial   = 4.0f;
-    float         present_growth    = 1.6f;   ///< πολλαπλασιαστής ανά iteration
-    std::uint16_t history_increment = 1;      ///< αύξηση history ανά κόμβο σε conflict
-    float         history_growth    = 1.4f;   ///< πολλαπλασιαστής του υπάρχοντος history (1 = γραμμικό)
-    SearchCosts   costs{};
+    float         present_growth    = 1.6f;   ///< multiplier per iteration
+    std::uint16_t history_increment = 1;      ///< history added per conflicting node
+    float         history_growth    = 1.4f;   ///< multiplier of existing history (1 = linear)
+    SearchCosts   costs{};                    ///< A* move costs
 };
 
+/// @brief Negotiated-congestion router over a RoutingGrid.
 class PathFinder {
 public:
-    /// Το grid τροποποιείται (present/history costs). Τα owner/flags μένουν.
+    /// @param board Board (nets, pads, rules, layer directions).
+    /// @param rg    Routing grid; its present/history costs are modified,
+    ///              owner/flags are kept.
+    /// @param opt   Options.
     PathFinder(const Board& board, grid::RoutingGrid& rg, PathFinderOptions opt = {});
 
+    /// @brief Routes every routable net.
+    /// @return Routes, per-iteration trace, remaining conflicts, unroutable nets.
+    /// @note Each iteration is O(Σ A* cost of rerouted nets) plus O(route
+    ///       nodes · stencil) for occupancy updates; there are no full-grid passes.
     [[nodiscard]] RouteResult run();
 
-    /// Πόσα nets έχουν άξονα στο κελί (μετά το run()).
+    /// @return How many nets have a centreline through the cell (after run()).
     [[nodiscard]] std::uint16_t usage(CellIndex c) const noexcept { return occ_.usage(c); }
 
-    /// Κατάσταση clearance μετά το run(): τη χρειάζεται ο optimizer.
+    /// @brief Clearance state after run(); the optimizer needs it.
     [[nodiscard]] Occupancy&       occupancy() noexcept { return occ_; }
     [[nodiscard]] const Occupancy& occupancy() const noexcept { return occ_; }
 
-    /// Τα κόστη που χρησιμοποιεί το A* (με τις κατευθύνσεις των layers του board):
-    /// τα ίδια πρέπει να πάρει και ο optimizer.
+    /// @brief Costs used by A* (with the board's layer directions); the
+    ///        optimizer must use the same ones.
     [[nodiscard]] const SearchCosts& costs() const noexcept { return opt_.costs; }
 
 private:
+    /// @brief Work item: one net and the access cells of each of its pads.
     struct NetTask {
         NetId                               net;
-        std::vector<std::vector<CellIndex>> pins;  ///< ανά pad: κελιά πρόσβασης (όλα τα layers για TH)
+        std::vector<std::vector<CellIndex>> pins;  ///< per pad: access cells (all layers for TH)
     };
 
+    /// @brief Routes one net as a growing tree: repeated multi-source A* from
+    ///        the tree to the remaining pins. @return false if a pin is unreachable.
     bool route_net(const NetTask& task, NetRoute& out);
 
     const Board&              board_;
@@ -76,11 +100,11 @@ private:
     AStar                     astar_;
     Occupancy                 occ_;
 
-    // Scratch buffers, επαναχρησιμοποιούνται σε κάθε net.
+    // Scratch buffers, reused for every net (no per-net allocation in steady state).
     std::vector<CellIndex>    sources_;
     std::vector<CellIndex>    targets_;
-    std::vector<CellIndex>    terminals_;
-    std::size_t               expanded_ = 0;  ///< A* expansions στο τρέχον iteration  ///< όλα τα pins του net (ζώνες pin escape)
+    std::vector<CellIndex>    terminals_;     ///< all pins of the net (pin-escape zones)
+    std::size_t               expanded_ = 0;  ///< A* expansions in the current iteration
     std::vector<CellIndex>    path_;
     std::vector<CellIndex>    conflict_cells_;
     std::vector<std::uint8_t> pin_done_;
