@@ -85,6 +85,8 @@ add_library(router_core
   src/export/gerber_writer.cpp
   src/export/drill_writer.cpp
   src/export/fabrication_exporter.cpp
+  # Native KiCad .kicad_pcb writer (Phase 5A).
+  src/export/kicad_pcb_writer.cpp
   # LTspice .asc -> logical netlist (Phase 1 of the LTspice-to-PCB pipeline).
   src/spice/asc_lexer.cpp
   src/spice/asc_parser.cpp
@@ -145,6 +147,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(wire_jumper_test    tests/wire_jumper_test.cpp        router_core  LABELS integration)
   pcb_add_test(ground_pour_test    tests/ground_pour_test.cpp        router_core  LABELS integration)
   pcb_add_test(fabrication_export_test tests/fabrication_export_test.cpp router_core LABELS integration)
+  pcb_add_test(kicad_export_test   tests/kicad_export_test.cpp       router_core  LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

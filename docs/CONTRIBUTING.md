@@ -15,7 +15,9 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 4B.2  | Jumper pad insertion, B.Cu flattening, jumper DRC | `src/router/wire_jumper.*` | done |
 | 4C.1  | Ground pour, thermal reliefs, island pruning | `src/plane/ground_pour.*` | done |
 | 4C.2  | Fabrication export: RS-274X Gerber, Excellon drill | `src/export/{gerber,drill}_writer.*`, `fabrication_exporter.*` | done |
-| 5     | Dear ImGui GUI                          | planned            |        |
+| 5A    | Native KiCad `.kicad_pcb` writer (KiCad 7/8) | `src/export/kicad_pcb_writer.*` | done |
+| 5B    | Dear ImGui GUI                          | planned            |        |
+| 5C    | CLI / GUI export integration (Gerber, drill, KiCad) | planned |        |
 
 ## Quality standard (required for every commit, and for Phases 3, 4 and 5)
 
@@ -63,7 +65,12 @@ Phase-specific topics that must be documented this way:
   - when a jumper is inserted instead of a via;
   - the pour clearance and thermal-relief geometry, with units;
   - how islands are detected and removed.
-- **Phase 5 (Dear ImGui GUI):**
+- **Phase 5A (KiCad export):**
+  - the KiCad S-expression grammar emitted and why (format version, layer
+    names and numbers, KiCad 7 / 8 compatibility);
+  - the nm (y up) to mm (y down) conversion and how footprint rotation is
+    applied to local pad positions.
+- **Phase 5B (Dear ImGui GUI):**
   - the frame and loop model;
   - which state is owned where;
   - how the review lock (`MappedDesign::has_unconfirmed_components`) gates
