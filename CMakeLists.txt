@@ -81,6 +81,10 @@ add_library(router_core
   src/router/wire_jumper.cpp
   # Copper ground pour + thermal reliefs (Phase 4C.1).
   src/plane/ground_pour.cpp
+  # Fabrication export: RS-274X Gerber + Excellon drill (Phase 4C.2).
+  src/export/gerber_writer.cpp
+  src/export/drill_writer.cpp
+  src/export/fabrication_exporter.cpp
   # LTspice .asc -> logical netlist (Phase 1 of the LTspice-to-PCB pipeline).
   src/spice/asc_lexer.cpp
   src/spice/asc_parser.cpp
@@ -140,6 +144,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(router_bridge_test  tests/router_bridge_test.cpp      router_core  LABELS integration)
   pcb_add_test(wire_jumper_test    tests/wire_jumper_test.cpp        router_core  LABELS integration)
   pcb_add_test(ground_pour_test    tests/ground_pour_test.cpp        router_core  LABELS integration)
+  pcb_add_test(fabrication_export_test tests/fabrication_export_test.cpp router_core LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

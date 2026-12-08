@@ -14,7 +14,7 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 4B.1  | Jumper infrastructure, M3 drill fix, virtual jumper pathfinding | `src/router/wire_jumper.*` | done |
 | 4B.2  | Jumper pad insertion, B.Cu flattening, jumper DRC | `src/router/wire_jumper.*` | done |
 | 4C.1  | Ground pour, thermal reliefs, island pruning | `src/plane/ground_pour.*` | done |
-| 4C.2  | Fabrication export (Gerber / drill)     | planned            |        |
+| 4C.2  | Fabrication export: RS-274X Gerber, Excellon drill | `src/export/{gerber,drill}_writer.*`, `fabrication_exporter.*` | done |
 | 5     | Dear ImGui GUI                          | planned            |        |
 
 ## Quality standard (required for every commit, and for Phases 3, 4 and 5)
