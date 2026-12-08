@@ -253,6 +253,7 @@ struct PlacedBoard {
     std::int64_t                      height_nm = 0;  ///< board extent along y (nm)
     std::vector<PlacedComponent>      components;     ///< in MappedDesign order
     std::vector<Circle<std::int64_t>> keepouts;       ///< M3 corner keepouts + user keepouts
+    std::vector<std::string>          net_names;      ///< by spice::NetId index (from MappedDesign)
 
     /// @brief True if any two component bounding boxes overlap (interiors,
     ///        touching is fine) or any bounding box enters a keepout circle.
@@ -270,6 +271,9 @@ struct PlacedBoard {
     ///        as rectilinear Steiner trees).
     /// @return Total HPWL in nm. O(total pads).
     [[nodiscard]] std::int64_t calculate_hpwl_nm() const;
+
+    /// @return The net's name, or "N<index>" if no name table is available. O(1).
+    [[nodiscard]] std::string net_name(spice::NetId net) const;
 
     /// @return The part with this designator (case-insensitive), or nullptr. O(n).
     [[nodiscard]] const PlacedComponent* find(std::string_view ref) const noexcept;

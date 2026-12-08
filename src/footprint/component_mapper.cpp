@@ -259,6 +259,8 @@ const MappedComponent* MappedDesign::find(std::string_view ref) const noexcept {
 
 MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& overrides) const {
     MappedDesign d;
+    d.net_names.reserve(graph.nets.size());
+    for (const auto& n : graph.nets) d.net_names.push_back(n.name);
     auto warn = [&](std::string_view ref, std::string msg) { d.warnings.push_back({std::string{ref}, std::move(msg)}); };
     std::set<std::string> used_overrides;
 

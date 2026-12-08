@@ -114,6 +114,12 @@ std::int64_t PlacedBoard::calculate_hpwl_nm() const {
     return total;
 }
 
+std::string PlacedBoard::net_name(spice::NetId net) const {
+    if (net.valid() && net.index() < net_names.size() && !net_names[net.index()].empty())
+        return net_names[net.index()];
+    return "N" + std::to_string(net.valid() ? net.index() : 0);
+}
+
 const PlacedComponent* PlacedBoard::find(std::string_view ref) const noexcept {
     for (const PlacedComponent& c : components)
         if (spice::iequals(c.component.ref, ref)) return &c;

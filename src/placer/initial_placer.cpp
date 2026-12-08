@@ -235,6 +235,7 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
     board.width_nm  = W;
     board.height_nm = H;
     board.keepouts  = L.keepouts();
+    board.net_names = design.net_names;
     board.components.reserve(comps.size());
     for (auto& p : placed) board.components.push_back(std::move(*p));  // all set, or we threw
     return board;

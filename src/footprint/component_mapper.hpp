@@ -98,6 +98,9 @@ struct MapWarning {
 struct MappedDesign {
     std::vector<MappedComponent> components;
     std::vector<MapWarning>      warnings;
+    /// Net names indexed by spice::NetId::index() (copied from the
+    /// CircuitGraph), so later stages can name nets without the graph.
+    std::vector<std::string>     net_names;
 
     /// @brief The review lock: true while any part is NeedsReview. O(n).
     [[nodiscard]] bool has_unconfirmed_components() const noexcept;
