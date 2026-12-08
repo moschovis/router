@@ -114,6 +114,14 @@ struct SearchCosts {
     /// is not penalised or pushed into a via. 0 = disabled.
     std::int32_t escape_radius = 4;
     bool  allow_diagonal = true;   ///< enable 45° moves
+    /// Hard direction constraint ("infinite wrong-way cost"): on a layer
+    /// with a preferred direction only moves ALONG it are generated — no
+    /// wrong-way orthogonal and no diagonal moves — outside pin-escape zones.
+    /// Paths on such a layer are therefore straight, axis-aligned runs
+    /// (used for the virtual jumper planes of router/wire_jumper). Removing
+    /// edges keeps the heuristic admissible and consistent. An infinite
+    /// wrong_way cannot be used instead: the heuristic would compute ∞·0 = NaN.
+    bool  forbid_wrong_way = false;
 
     /// @brief Move costs on layer z: horizontal, vertical, diagonal.
     struct Moves { float h, v, d; };

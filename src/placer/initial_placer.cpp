@@ -236,6 +236,7 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
     board.height_nm = H;
     board.keepouts  = L.keepouts();
     board.net_names = design.net_names;
+    board.mounting_hole_count = config_.enable_mounting_holes ? 4 : 0;  // corners come first
     board.components.reserve(comps.size());
     for (auto& p : placed) board.components.push_back(std::move(*p));  // all set, or we threw
     return board;

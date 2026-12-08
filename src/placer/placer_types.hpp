@@ -254,6 +254,9 @@ struct PlacedBoard {
     std::vector<PlacedComponent>      components;     ///< in MappedDesign order
     std::vector<Circle<std::int64_t>> keepouts;       ///< M3 corner keepouts + user keepouts
     std::vector<std::string>          net_names;      ///< by spice::NetId index (from MappedDesign)
+    /// keepouts[0 .. mounting_hole_count) are M3 corner mounting holes (real
+    /// 3.20 mm NPTH drills); the rest are pure keepout zones.
+    std::size_t                       mounting_hole_count = 0;
 
     /// @brief True if any two component bounding boxes overlap (interiors,
     ///        touching is fine) or any bounding box enters a keepout circle.

@@ -11,7 +11,8 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 3A    | Placer types, board sizer, legal grid placement | `src/placer/` | done |
 | 3B    | Simulated annealing optimiser, AutoPlacer facade | `src/placer/` | done |
 | 4A    | PlacedBoard-to-router bridge, end-to-end routing | `src/router/board_bridge.*` | done |
-| 4B    | Jumpers and copper pour                 | planned            |        |
+| 4B.1  | Jumper infrastructure, M3 drill fix, virtual jumper pathfinding | `src/router/wire_jumper.*` | done |
+| 4B.2+ | Jumper export, copper pour              | planned            |        |
 | 5     | Dear ImGui GUI                          | planned            |        |
 
 ## Quality standard (required for every commit, and for Phases 3, 4 and 5)

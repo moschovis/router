@@ -97,6 +97,7 @@ struct Pad {
     PadShape  shape{};
     LayerMask layers{};
     Coord     drill = 0;         ///< hole diameter, 0 = SMD or unknown
+    bool      plated = true;     ///< false: non-plated hole (NPTH, e.g. M3 mounting hole), no copper
     NetId     net{};             ///< invalid() if the pad belongs to no net
 
     [[nodiscard]] bool is_through_hole() const noexcept { return layers.count() > 1; }

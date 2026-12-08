@@ -237,16 +237,25 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         // ±z = ±stride_z — pure additions, no (x, y, z) -> index multiply.
         // Orthogonal moves. Passable neighbours are remembered for the
         // diagonals' corner-cutting check.
+        // Hard direction constraint (SearchCosts::forbid_wrong_way): on a
+        // biased layer outside escape zones only moves along the preferred
+        // direction exist. Default off: one predictable branch per expansion.
+        const Direction pref = z < costs_.preferred.size() ? costs_.preferred[z] : Direction::Any;
+        const bool hard = costs_.forbid_wrong_way && !escape && pref != Direction::Any;
+        const bool h_ok = !hard || pref == Direction::Horizontal;
+        const bool v_ok = !hard || pref == Direction::Vertical;
+
         bool open_xm = false, open_xp = false, open_ym = false, open_yp = false;
         const CellIndex xm{ci - 1}, xp{ci + 1}, ym{ci - sy}, yp{ci + sy};
-        if (p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, z, mv.h); }
-        if (p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, z, mv.h); }
-        if (p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, z, mv.v); }
-        if (p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, z, mv.v); }
+        if (h_ok && p.x > 0 && grid_.at(xm).passable_for(net))     { open_xm = true; relax(cur.cell, cur.g, xm, p.x - 1, p.y, z, mv.h); }
+        if (h_ok && p.x + 1 < W && grid_.at(xp).passable_for(net)) { open_xp = true; relax(cur.cell, cur.g, xp, p.x + 1, p.y, z, mv.h); }
+        if (v_ok && p.y > 0 && grid_.at(ym).passable_for(net))     { open_ym = true; relax(cur.cell, cur.g, ym, p.x, p.y - 1, z, mv.v); }
+        if (v_ok && p.y + 1 < H && grid_.at(yp).passable_for(net)) { open_yp = true; relax(cur.cell, cur.g, yp, p.x, p.y + 1, z, mv.v); }
 
         // Διαγώνιες: μόνο αν και οι δύο ορθογώνιοι γείτονες είναι ανοιχτοί (no
         // corner cutting). Η απόσταση από tracks άλλων nets ελέγχεται από το halo.
-        if (costs_.allow_diagonal) {
+        // Under the hard constraint at most one axis is open, so none qualify.
+        if (costs_.allow_diagonal && !hard) {
             const auto diag = [&](bool oa, bool ob, CellIndex to, std::int32_t x, std::int32_t y) {
                 if (!oa || !ob) return;
                 if (!grid_.at(to).passable_for(net)) return;

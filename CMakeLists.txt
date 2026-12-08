@@ -77,6 +77,8 @@ add_library(router_core
   src/router/optimizer.cpp
   # PlacedBoard -> Board bridge + routing pipeline (Phase 4A).
   src/router/board_bridge.cpp
+  # Wire jumpers for single-sided boards (Phase 4B.1).
+  src/router/wire_jumper.cpp
   # LTspice .asc -> logical netlist (Phase 1 of the LTspice-to-PCB pipeline).
   src/spice/asc_lexer.cpp
   src/spice/asc_parser.cpp
@@ -134,6 +136,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(component_mapper_test tests/component_mapper_test.cpp router_core LABELS unit)
   pcb_add_test(placer_test         tests/placer_test.cpp             router_core  LABELS unit)
   pcb_add_test(router_bridge_test  tests/router_bridge_test.cpp      router_core  LABELS integration)
+  pcb_add_test(wire_jumper_test    tests/wire_jumper_test.cpp        router_core  LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

@@ -131,12 +131,17 @@ Board BoardBridge::to_board(const placer::PlacedBoard& placed, const footprint::
                 if (sn.valid()) pad.net = board_net(sn);
             } else {
                 pad.shape = Disk{pos[i], half_up(pd.drill)};  // NPTH: obstacle, no net
+                pad.plated = false;
             }
             b.add_pad(std::move(pad));
         }
     }
 
     // Keepouts: netless round pads on every layer -> Obstacle in the grid.
+    // The first mounting_hole_count are M3 corner holes: they also carry the
+    // real 3.20 mm non-plated drill, so fabrication outputs get drill hits.
+    // The keepout disk (6.00 mm) stays the obstacle shape: it covers the
+    // screw head / washer, not just the hole.
     for (std::size_t k = 0; k < placed.keepouts.size(); ++k) {
         const Circle<std::int64_t>& ko = placed.keepouts[k];
         Pad pad;
@@ -144,6 +149,8 @@ Board BoardBridge::to_board(const placer::PlacedBoard& placed, const footprint::
         pad.position = ko.center;
         pad.shape = Disk{ko.center, ko.radius};
         pad.layers = all;
+        pad.plated = false;
+        pad.drill = k < placed.mounting_hole_count ? placer::kMountingHoleDrillNm : 0;
         b.add_pad(std::move(pad));
     }
     return b;
@@ -205,23 +212,49 @@ bool BoardBridge::verify_obstacles(const Board& board, const grid::RoutingGrid& 
 
 RoutingResult BoardBridge::route(const placer::PlacedBoard& placed, const footprint::DesignRules& rules,
                                  int layer_count, const RoutingConfig& config) {
-    RoutingResult res;
-
     // 1. Board.
-    auto t0 = Clock::now();
-    res.board = to_board(placed, rules, layer_count, config.grid_step_nm);
-    res.timing.board_ms = ms_since(t0);
+    const auto t0 = Clock::now();
+    Board board = to_board(placed, rules, layer_count, config.grid_step_nm);
+    const double board_ms = ms_since(t0);
+    RoutingResult res = route_board(std::move(board), config);
+    res.timing.board_ms = board_ms;
+    return res;
+}
+
+RoutingResult BoardBridge::route_board(Board board_in, const RoutingConfig& config) {
+    if (config.grid_step_nm <= 0) throw std::invalid_argument("BoardBridge: grid step must be positive");
+    RoutingResult res;
+    res.board = std::move(board_in);
     const Board& board = res.board;
 
     // 2. Grid (+ 3. verification of the rasterised obstacles).
-    t0 = Clock::now();
+    auto t0 = Clock::now();
     grid::GridOptions gopt;
     gopt.step = config.grid_step_nm;
     res.grid = grid::GridBuilder{board, gopt}.build();
-    res.timing.grid_build_ms = ms_since(t0);
     res.obstacles_verified = verify_obstacles(board, res.grid);
     if (!res.obstacles_verified)
         throw std::logic_error("BoardBridge: keepouts / edge margin not fully rasterised as obstacles");
+
+    // Via lattice: forbid via centres on every node that is not a multiple of
+    // the lattice pitch from the outline origin. Nodes are compared in nm, so
+    // this is exact whenever the lattice is a multiple of the grid step
+    // (2.54 mm = 20 × 0.127 mm); otherwise only coinciding nodes stay open.
+    if (config.via_lattice_nm > 0) {
+        grid::Grid3D& g = res.grid.grid;
+        const Point o = res.grid.xf.origin();
+        for (std::uint32_t y = 0; y < g.height(); ++y)
+            for (std::uint32_t x = 0; x < g.width(); ++x) {
+                const bool on = (res.grid.xf.to_nm_x(x) - o.x) % config.via_lattice_nm == 0 &&
+                                (res.grid.xf.to_nm_y(y) - o.y) % config.via_lattice_nm == 0;
+                if (on) continue;
+                for (std::uint32_t z = 0; z < g.layers(); ++z)
+                    g.at(grid::GridPos{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y),
+                                       LayerId::from_index(z)})
+                        .set(grid::CellFlag::ViaForbidden);
+            }
+    }
+    res.timing.grid_build_ms = ms_since(t0);
 
     // 4. Negotiated-congestion routing. PathFinder is bounded by
     //    max_iterations, so a deadlocked topology (typical on 1 layer) ends
@@ -231,6 +264,8 @@ RoutingResult BoardBridge::route(const placer::PlacedBoard& placed, const footpr
     popt.max_iterations = config.max_iterations;
     popt.costs.wrong_way = config.wrong_way;
     popt.costs.via = config.via_cost;
+    popt.costs.escape_radius = config.escape_radius;
+    popt.costs.forbid_wrong_way = config.forbid_wrong_way;
     PathFinder pf{board, res.grid, popt};
     res.routes = pf.run();
     res.timing.routing_ms = ms_since(t0);

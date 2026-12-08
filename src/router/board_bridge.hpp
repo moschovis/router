@@ -35,8 +35,9 @@
 //     size.
 //   * Nets: one pcb::Net per distinct connected spice net, named from
 //     PlacedBoard::net_names, in order of first appearance (deterministic).
-//   * Keepouts (M3 corner + user circles): netless round "pads" on all layers
-//     ("KEEPOUT<n>-1"). The grid builder rasterises netless pads as
+//   * Keepouts (M3 corner + user circles): netless, non-plated round "pads"
+//     on all layers ("KEEPOUT<n>-1"); the M3 corner ones carry the real
+//     3.20 mm drill (PlacedBoard::mounting_hole_count). The grid builder rasterises netless pads as
 //     Obstacle, dilated by clearance + ½ track width, on every layer — exactly
 //     the semantics of a mechanical keepout — with no change to the router.
 //
@@ -70,6 +71,16 @@ struct RoutingConfig {
     float        via_cost       = 20.0f;  ///< via cost in grid steps of track
     bool         optimize       = true;   ///< shortcut + miter post-pass
     std::int64_t grid_step_nm   = kDefaultRoutingGridStepNm;
+    /// Pin-escape radius in cells (SearchCosts::escape_radius): near a pin
+    /// the direction bias is waived. 0 disables it (needed when the bias is
+    /// used as a hard constraint, e.g. straight-only jumper planes).
+    std::int32_t escape_radius  = 4;
+    /// If > 0, vias may only be centred on nodes at multiples of this pitch
+    /// (nm) from the outline origin, e.g. 2.54 mm for hand-drilled jumper
+    /// holes on the THT grid. 0 = anywhere the grid builder allows.
+    std::int64_t via_lattice_nm = 0;
+    /// Hard layer-direction constraint (SearchCosts::forbid_wrong_way).
+    bool         forbid_wrong_way = false;
 };
 
 /// @brief One straight-segment polyline of track on one layer (nm, corners only).
@@ -147,6 +158,14 @@ public:
     ///         (an internal invariant, never expected).
     [[nodiscard]] static RoutingResult route(const placer::PlacedBoard& placed, const footprint::DesignRules& rules,
                                              int layer_count = 2, const RoutingConfig& config = RoutingConfig{});
+
+    /// @brief Routing pipeline on an already-built Board (custom layer stacks,
+    ///        e.g. the jumper planes of WireJumperSynthesizer): grid build ->
+    ///        obstacle verification -> via lattice -> PathFinder -> optimiser.
+    ///        route() is to_board() followed by this. timing.board_ms is 0.
+    /// @throws std::invalid_argument for a non-positive grid step;
+    ///         std::logic_error as route().
+    [[nodiscard]] static RoutingResult route_board(Board board, const RoutingConfig& config = RoutingConfig{});
 
     /// @brief Checks that the grid blocks what it must, on every layer:
     ///        every node whose centre lies inside a netless round pad
