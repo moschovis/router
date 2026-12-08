@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file wire_jumper.hpp
-// @brief Wire-jumper planning for single-sided boards (Phase 4B.1): when the
-//        circuit cannot be routed on one copper layer, find the few straight
-//        wire links ("jumpers") on the component side that make it routable.
+// @brief Wire jumpers for single-sided boards: planning on virtual jumper
+//        planes (Phase 4B.1) and physical synthesis — jumper pads, copper
+//        flattened onto B.Cu, clearance legalisation (Phase 4B.2).
 //
 // Problem solved
 //   Home-etched LabDIY boards are single-sided: one copper layer (B.Cu). Any
@@ -61,6 +61,37 @@
 //      its plane's direction, min_span ≤ span ≤ max_span, and on the grid
 //      when snap_to_grid. Rejected candidates are reported with a reason and
 //      their nets count as unrouted.
+//
+// Physical synthesis (route_with_jumpers = plan_jumpers + insert_jumper_pads)
+//   The virtual planes exist only during routing. The manufactured board is
+//   single-sided: ONE copper layer (B.Cu) plus wire links on the component
+//   side, each soldered into two plated holes. insert_jumper_pads() turns a
+//   plan into that board:
+//     a) physical board = BoardBridge::to_board(placed, rules, 1): the real
+//        B.Cu layer, component pads, keepouts (M3 drills);
+//     b) per jumper, two plated THT pads "JMP<n>-1"/"JMP<n>-2" at the hole
+//        centres: drill 0.8 mm, land = rules.min_pad_diameter (annular ring
+//        (1.8 − 0.8)/2 = 0.5 mm LabDIY, 0.4 mm FabHouse), all layers of the
+//        board, on the jumper's net. Two jumpers of one net meeting at one
+//        hole (an L-shaped link) share a single pad;
+//     c) copper flattening: tracks on JMP.H / JMP.V are dropped (they are the
+//        wires, not copper) and the B.Cu tracks are relabelled to the physical
+//        board's B.Cu; layer changes become pads, so there are no vias. A
+//        track end inside a pad of its net but not at its centre (possible
+//        only on a grid that does not contain the 2.54 mm lattice) gets a
+//        short stub to the centre — inside the pad's copper, so clearance is
+//        unchanged. With snap_to_grid the 0.127 mm grid contains every pad
+//        centre and every hole, and no stub is ever needed;
+//     d) DRC of every jumper pad against the physical board: ≥ clearance to
+//        B.Cu tracks and to pads (component and jumper) of other nets,
+//        ≥ edge_clearance to the outline, and no overlap with a keepout
+//        (mechanical zone: the land may touch, never enter, the M3 washer
+//        area). The router already enforced these through its via halo, so
+//        on a fresh plan this is a verification; it matters when the plan
+//        and the physical board disagree (obstacles added after planning,
+//        larger lands). A jumper with a failing pad is rejected — its pads
+//        are not inserted — and its net is reported unrouted.
+//   Complexity: O(J · (pads + track segments)) for J jumpers.
 //
 // Units & coordinate conventions
 //   Integer nm, board frame (origin lower-left, y up), as BoardBridge.
@@ -132,6 +163,12 @@ struct JumperRoutingResult {
     std::vector<WireJumper>  rejected_jumpers;         ///< candidates failing validation
     std::vector<std::string> rejection_reasons;        ///< parallel to rejected_jumpers
     RoutingResult            routing;                  ///< the final routing run (board, grid, routes)
+
+    // -- Physical synthesis (insert_jumper_pads / route_with_jumpers) ----------------
+    std::vector<RoutePath>   bottom_layer_paths;  ///< B.Cu copper only, physical board ids, no vias
+    Board                    physical_board;      ///< 1 layer (B.Cu) + component, keepout and jumper pads
+    std::size_t              jumper_pad_count = 0;  ///< pads inserted (shared holes counted once)
+    bool                     physical = false;    ///< insert_jumper_pads() has run
 };
 
 /// @brief Plans wire jumpers for single-sided boards (see file header).
@@ -147,6 +184,28 @@ public:
     [[nodiscard]] static JumperRoutingResult plan_jumpers(const placer::PlacedBoard& placed,
                                                           const footprint::DesignRules& rules,
                                                           const JumperConfig& config = JumperConfig{});
+
+    /// @brief Full single-sided synthesis: plan_jumpers() then
+    ///        insert_jumper_pads(). If the 1-layer route is already complete
+    ///        the result carries no jumpers (still flattened onto the physical
+    ///        board for a uniform interface).
+    /// @return bottom_layer_paths / physical_board / jumpers ready for export.
+    [[nodiscard]] static JumperRoutingResult route_with_jumpers(const placer::PlacedBoard& placed,
+                                                                const footprint::DesignRules& rules,
+                                                                const JumperConfig& config = JumperConfig{});
+
+    /// @brief Physical step on an existing plan (see file header a–d).
+    /// @param placed The placement the physical board is built from (may
+    ///               differ from the planned one, e.g. an added keepout:
+    ///               the DRC then catches pads the plan did not foresee).
+    /// @param rules  Manufacturing rules (clearances, land diameter).
+    /// @param config Drill diameter.
+    /// @param plan   Output of plan_jumpers() for (a compatible) placement.
+    /// @return The plan completed with the physical fields; jumpers whose pads
+    ///         fail DRC move to rejected_jumpers with a reason.
+    [[nodiscard]] static JumperRoutingResult insert_jumper_pads(const placer::PlacedBoard& placed,
+                                                                const footprint::DesignRules& rules,
+                                                                const JumperConfig& config, JumperRoutingResult plan);
 
     /// @brief The 3-layer virtual board of step 2 (exposed for tests and
     ///        debugging). O(pads + components).

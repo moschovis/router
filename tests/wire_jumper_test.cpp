@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file wire_jumper_test.cpp
-// @brief Phase 4B.1 tests: M3 mounting-hole drills in BoardBridge, a forced
-//        single-layer crossing that needs exactly one jumper, and straightness
-//        / span / grid validation of every extracted jumper (synthetic cross
-//        and the deadlocked LabDIY reference amplifier).
+// @brief Phase 4B tests.
+//        4B.1: M3 mounting-hole drills in BoardBridge, a forced single-layer
+//        crossing that needs exactly one jumper, straightness / span / grid
+//        validation of every extracted jumper.
+//        4B.2: physical synthesis — jumper pads, copper flattened onto B.Cu,
+//        an independent full-board DRC of the single-sided result, and clean
+//        rejection of jumper lands that violate clearance.
 #include "footprint/component_mapper.hpp"
 #include "footprint/design_rules.hpp"
 #include "footprint/footprint_db.hpp"
@@ -14,6 +17,7 @@
 #include "spice/asc_parser.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -309,12 +313,22 @@ void test_forced_cross() {
 // ---------------------------------------------------------------------------
 // 3. Straightness and span bounds on a real design
 // ---------------------------------------------------------------------------
+/// The LabDIY amplifier through route_with_jumpers(), computed once (the
+/// planning fields are those of plan_jumpers(); the physical step only adds).
+const JumperRoutingResult& amp_lab() {
+    static const JumperRoutingResult r = [] {
+        const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
+        const auto design = pcb::footprint::ComponentMapper{}.map(pcb::spice::parse_asc(kAmp));
+        const PlacedBoard placed = pcb::placer::AutoPlacer::place(design, lab, PlacerConfig::for_rules(lab));
+        return WireJumperSynthesizer::route_with_jumpers(placed, lab);
+    }();
+    return r;
+}
+
 void test_amplifier_jumpers() {
     const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
-    const auto design = pcb::footprint::ComponentMapper{}.map(pcb::spice::parse_asc(kAmp));
-    const PlacedBoard placed = pcb::placer::AutoPlacer::place(design, lab, PlacerConfig::for_rules(lab));
     const JumperConfig cfg;
-    const JumperRoutingResult r = WireJumperSynthesizer::plan_jumpers(placed, lab, cfg);
+    const JumperRoutingResult& r = amp_lab();
     std::printf("  LabDIY amplifier: planar %s; with jumpers %s, %zu jumper(s), %zu rejected, %.2f mm copper, "
                 "%.2f mm wire, %d unrouted\n",
                 r.planar_success ? "ok" : "deadlocked", r.success ? "complete" : "INCOMPLETE", r.jumpers.size(),
@@ -354,12 +368,266 @@ void test_amplifier_jumpers() {
         }
 }
 
+// ===========================================================================
+// Phase 4B.2: physical synthesis
+// ===========================================================================
+
+double point_seg(Point p, Point a, Point b) {
+    const double ax = static_cast<double>(a.x), ay = static_cast<double>(a.y);
+    const double dx = static_cast<double>(b.x) - ax, dy = static_cast<double>(b.y) - ay;
+    const double px = static_cast<double>(p.x) - ax, py = static_cast<double>(p.y) - ay;
+    const double l2 = dx * dx + dy * dy;
+    const double t = l2 == 0 ? 0 : std::clamp((px * dx + py * dy) / l2, 0.0, 1.0);
+    return std::hypot(px - t * dx, py - t * dy);
+}
+
+int orient(Point a, Point b, Point c) {
+    const pcb::Wide v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    return (v > 0) - (v < 0);
+}
+
+double seg_seg(Point a, Point b, Point c, Point d) {
+    if (orient(a, b, c) * orient(a, b, d) < 0 && orient(c, d, a) * orient(c, d, b) < 0) return 0;
+    return std::min({point_seg(a, c, d), point_seg(b, c, d), point_seg(c, a, b), point_seg(d, a, b)});
+}
+
+double radius_of(const pcb::Pad& p) { return static_cast<double>(std::get<pcb::Disk>(p.shape).radius); }
+
+/// Minimum margins (actual − required, nm) of the physical single-sided board.
+struct Margins {
+    double track_track = 1e18, track_pad = 1e18, pad_pad = 1e18, keepout = 1e18, edge = 1e18;
+    int    violations = 0;
+    void take(double& slot, double margin) {
+        slot = std::min(slot, margin);
+        if (margin < 0) ++violations;
+    }
+};
+
+/// Exact DRC of `r.physical_board` + `r.bottom_layer_paths`, independent of
+/// the router: copper of different nets, keepouts, board edge.
+Margins physical_drc(const JumperRoutingResult& r) {
+    const pcb::Board& b = r.physical_board;
+    const auto& ru = b.rules();
+    const double w2 = static_cast<double>(ru.track_width) / 2, c = static_cast<double>(ru.clearance);
+    struct S { pcb::NetId net; Point a, q; };
+    std::vector<S> segs;
+    for (const auto& p : r.bottom_layer_paths)
+        for (const auto& t : p.tracks)
+            for (std::size_t i = 1; i < t.points.size(); ++i) segs.push_back({p.net, t.points[i - 1], t.points[i]});
+    const auto keep = [](const pcb::Pad& p) { return p.pin.component.starts_with("KEEPOUT"); };
+    const pcb::Box& o = b.outline();
+    const auto edge = [&](Point p) {
+        return static_cast<double>(std::min({p.x - o.min.x, o.max.x - p.x, p.y - o.min.y, o.max.y - p.y}));
+    };
+
+    Margins m;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+        m.take(m.edge, std::min(edge(segs[i].a), edge(segs[i].q)) - w2 - static_cast<double>(ru.edge_clearance));
+        for (std::size_t j = i + 1; j < segs.size(); ++j)
+            if (segs[j].net != segs[i].net)
+                m.take(m.track_track, seg_seg(segs[i].a, segs[i].q, segs[j].a, segs[j].q) - 2 * w2 - c);
+        for (const pcb::Pad& p : b.pads()) {
+            if (p.net.valid() && p.net == segs[i].net) continue;
+            m.take(keep(p) ? m.keepout : m.track_pad, point_seg(p.position, segs[i].a, segs[i].q) - radius_of(p) - w2 - c);
+        }
+    }
+    const auto pads = b.pads();
+    for (std::size_t i = 0; i < pads.size(); ++i)
+        for (std::size_t j = i + 1; j < pads.size(); ++j) {
+            const pcb::Pad &p = pads[i], &q = pads[j];
+            if (keep(p) && keep(q)) continue;
+            if (p.net.valid() && p.net == q.net) continue;
+            const double d = std::sqrt(static_cast<double>(pcb::dist2(p.position, q.position))) - radius_of(p) - radius_of(q);
+            if (keep(p) || keep(q)) m.take(m.keepout, d);  // mechanical zone: no overlap
+            else m.take(m.pad_pad, d - c);
+        }
+    return m;
+}
+
+/// Every B.Cu track ends at a pad centre of its net or on another track of
+/// its net (a branch point) — no floating ends; all tracks on the one layer.
+void check_flattened(const JumperRoutingResult& r) {
+    const pcb::Board& b = r.physical_board;
+    CHECK(b.layer_count() == 1 && b.layer(LayerId{0}).name == "B.Cu");
+    for (const auto& p : r.bottom_layer_paths) {
+        CHECK(p.vias.empty());
+        CHECK(p.net.valid() && b.net(p.net).name() == p.net_name);
+        for (const auto& t : p.tracks) {
+            CHECK(t.layer == LayerId{0} && t.points.size() >= 2);
+            for (const Point e : {t.points.front(), t.points.back()}) {
+                bool ok = false;
+                for (const pcb::Pad& pad : b.pads_of(p.net)) ok |= pad.position == e;
+                for (const auto& u : p.tracks)
+                    for (std::size_t i = 1; i < u.points.size() && !ok; ++i)
+                        if (&u != &t || (i != 1 && i != u.points.size() - 1)) ok |= on_segment(e, u.points[i - 1], u.points[i]);
+                if (!ok) std::printf("  floating end (%.3f, %.3f) on %s\n", static_cast<double>(e.x) / 1e6,
+                                     static_cast<double>(e.y) / 1e6, p.net_name.c_str());
+                CHECK(ok);
+            }
+        }
+    }
+}
+
+/// Jumper pads: present, plated, drilled 0.8 mm, positive annular ring, on the net.
+void check_jumper_pads(const JumperRoutingResult& r, const DesignRules& rules) {
+    const pcb::Board& b = r.physical_board;
+    std::size_t found = 0;
+    for (const WireJumper& j : r.jumpers) {
+        const auto net = b.find_net(j.net_name);
+        CHECK(net.has_value());
+        for (const Point h : {j.pad1, j.pad2}) {
+            const pcb::Pad* land = nullptr;
+            for (const pcb::Pad& p : b.pads())
+                if (p.position == h && p.pin.component.starts_with("JMP")) land = &p;
+            CHECK(land != nullptr);
+            if (land == nullptr) continue;
+            CHECK(land->plated && land->drill == 800'000 && land->net == *net);
+            CHECK(2 * std::get<pcb::Disk>(land->shape).radius == rules.min_pad_diameter);
+            CHECK(rules.min_pad_diameter - land->drill >= 2 * 400'000);  // annular ring ≥ 0.4 mm
+        }
+    }
+    for (const pcb::Pad& p : b.pads()) found += p.pin.component.starts_with("JMP") ? 1 : 0;
+    CHECK(found == r.jumper_pad_count);
+    CHECK(found <= 2 * r.jumpers.size());
+}
+
+// ---------------------------------------------------------------------------
+// 4. Forced cross, physically
+// ---------------------------------------------------------------------------
+void test_physical_forced_cross() {
+    const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
+    const JumperRoutingResult r = WireJumperSynthesizer::route_with_jumpers(forced_cross(), lab);
+    CHECK(r.physical && r.success && r.unrouted_net_count == 0);
+    CHECK(r.jumpers.size() == 1 && r.jumper_pad_count == 2);
+    check_flattened(r);
+    check_jumper_pads(r, lab);
+    if (r.jumpers.size() != 1) return;
+    const WireJumper& j = r.jumpers.front();
+
+    // The two pads, by name, at the expected coordinates.
+    const pcb::Board& b = r.physical_board;
+    const auto p1 = b.find_pad("JMP1", "1"), p2 = b.find_pad("JMP1", "2");
+    CHECK(p1 && p2);
+    if (!p1 || !p2) return;
+    CHECK(b.pad(*p1).position == j.pad1 && b.pad(*p2).position == j.pad2);
+    CHECK((j.pad1 == Point{5 * P, 6 * P} && j.pad2 == Point{7 * P, 6 * P}) ||
+          (j.pad1 == Point{6 * P, 5 * P} && j.pad2 == Point{6 * P, 7 * P}));
+
+    // DRC against the crossed net's track (the one passing between the holes).
+    const std::string other = j.net_name == "A" ? "B" : "A";
+    double margin = 1e18;
+    for (const auto& p : r.bottom_layer_paths)
+        if (p.net_name == other)
+            for (const auto& t : p.tracks)
+                for (std::size_t i = 1; i < t.points.size(); ++i)
+                    for (const auto id : {*p1, *p2})
+                        margin = std::min(margin, point_seg(b.pad(id).position, t.points[i - 1], t.points[i]) -
+                                                      radius_of(b.pad(id)) - static_cast<double>(lab.track_width) / 2 -
+                                                      static_cast<double>(lab.clearance));
+    std::printf("  forced cross physical: JMP1 lands, margin to crossed net %.3f mm\n", margin / 1e6);
+    CHECK(margin > 0 && margin < 1e17);
+    const Margins m = physical_drc(r);
+    CHECK(m.violations == 0);
+
+    // A clean planar board returns no jumpers but is still flattened.
+    const DesignRules fab = DesignRules::for_preset(RulePreset::FabHouse);
+    const JumperRoutingResult f = WireJumperSynthesizer::route_with_jumpers(forced_cross(), fab);
+    if (f.planar_success) {
+        CHECK(f.success && f.jumpers.empty() && f.jumper_pad_count == 0);
+        check_flattened(f);
+        CHECK(physical_drc(f).violations == 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. LabDIY amplifier: complete single-sided board
+// ---------------------------------------------------------------------------
+void test_physical_amplifier() {
+    const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
+    const JumperRoutingResult& r = amp_lab();
+    const Margins m = physical_drc(r);
+    std::printf("  LabDIY amplifier physical: %s, %zu jumpers, %zu jumper pads, %.2f mm B.Cu, margins (mm): "
+                "track-track %.3f track-pad %.3f pad-pad %.3f keepout %.3f edge %.3f\n",
+                r.success ? "complete" : "INCOMPLETE", r.jumpers.size(), r.jumper_pad_count,
+                static_cast<double>(r.total_wirelength_nm) / 1e6, m.track_track / 1e6, m.track_pad / 1e6,
+                m.pad_pad / 1e6, m.keepout / 1e6, m.edge / 1e6);
+    for (const auto& why : r.rejection_reasons) std::printf("    rejected: %s\n", why.c_str());
+
+    CHECK(!r.planar_success && r.used_jumper_pass && r.physical);
+    CHECK(r.success && r.unrouted_net_count == 0 && r.rejected_jumpers.empty());
+    CHECK(r.routing.conflict_cells == 0);
+    CHECK(r.bottom_layer_paths.size() == r.routing.routable_nets);  // 100 % of nets have copper
+    check_flattened(r);
+    check_jumper_pads(r, lab);
+    CHECK(m.violations == 0);
+    CHECK(m.track_track > 0 && m.track_pad > 0 && m.pad_pad > 0 && m.keepout >= 0 && m.edge >= 0);
+    // Metrics match the paths.
+    std::int64_t len = 0, wire = 0;
+    for (const auto& p : r.bottom_layer_paths) len += p.length_nm;
+    for (const auto& j : r.jumpers) wire += j.length_nm;
+    CHECK(len == r.total_wirelength_nm && wire == r.total_jumper_length_nm);
+    // Mounting holes are on the physical board with their drills.
+    int mh = 0;
+    for (const pcb::Pad& p : r.physical_board.pads()) mh += (p.drill == 3'200'000 && !p.plated) ? 1 : 0;
+    CHECK(mh == 4);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Clearance rejection
+// ---------------------------------------------------------------------------
+void test_clearance_rejection() {
+    const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
+    const JumperConfig cfg;
+    const PlacedBoard cross = forced_cross();
+    const JumperRoutingResult plan = WireJumperSynthesizer::plan_jumpers(cross, lab, cfg);
+    CHECK(plan.jumpers.size() == 1);
+    if (plan.jumpers.size() != 1) return;
+    const WireJumper j = plan.jumpers.front();
+
+    // (a) A mounting keepout added after planning, 2.2 mm from JMP1-1:
+    //     land radius 0.9 + keepout radius 1.5 = 2.4 mm > 2.2 mm.
+    PlacedBoard with_hole = cross;
+    with_hole.keepouts.push_back({{j.pad1.x, j.pad1.y - 2'200'000}, 1'500'000});
+    const JumperRoutingResult a = WireJumperSynthesizer::insert_jumper_pads(with_hole, lab, cfg, plan);
+    CHECK(!a.success && a.jumpers.empty() && a.rejected_jumpers.size() == 1);
+    CHECK(a.jumper_pad_count == 0 && !a.physical_board.find_pad("JMP1", "1").has_value());
+    CHECK(a.unrouted_net_count == 1 && a.unrouted_net_names.front() == j.net_name);
+    CHECK(a.rejection_reasons.size() == 1 && a.rejection_reasons.front().find("enters keepout") != std::string::npos);
+    std::printf("  rejection (keepout): %s\n", a.rejection_reasons.empty() ? "-" : a.rejection_reasons.front().c_str());
+
+    // (b) A foreign-net track squeezed 1.2 mm from JMP1-2's centre:
+    //     needs 0.9 (land) + 0.4 (half track) + 0.4 (clearance) = 1.7 mm.
+    JumperRoutingResult crowded = plan;
+    const std::string other = j.net_name == "A" ? "B" : "A";
+    for (auto& p : crowded.raw_paths)
+        if (p.net_name == other) {
+            const Point c = j.pad2;
+            const Point off = j.is_horizontal ? Point{0, 1'200'000} : Point{1'200'000, 0};
+            // Short (±1.27 mm along the jumper): crowds JMP1-2 only, not JMP1-1 5.08 mm away.
+            const Point dir = j.is_horizontal ? Point{P / 2, 0} : Point{0, P / 2};
+            p.tracks.push_back({LayerId{pcb::router::kJumperCopper}, {c + off - dir, c + off + dir}});
+        }
+    const JumperRoutingResult b = WireJumperSynthesizer::insert_jumper_pads(cross, lab, cfg, crowded);
+    CHECK(!b.success && b.jumpers.empty() && b.rejected_jumpers.size() == 1);
+    CHECK(b.unrouted_net_count == 1 && b.unrouted_net_names.front() == j.net_name);
+    CHECK(b.rejection_reasons.size() == 1 &&
+          b.rejection_reasons.front().find("JMP1-2 clearance to net " + other + " track") != std::string::npos);
+    std::printf("  rejection (track): %s\n", b.rejection_reasons.empty() ? "-" : b.rejection_reasons.front().c_str());
+
+    // The untouched plan still synthesises cleanly (control).
+    const JumperRoutingResult ok = WireJumperSynthesizer::insert_jumper_pads(cross, lab, cfg, plan);
+    CHECK(ok.success && ok.jumpers.size() == 1 && ok.jumper_pad_count == 2);
+}
+
 }  // namespace
 
 int main() {
     test_mounting_hole_drills();
     test_forced_cross();
     test_amplifier_jumpers();
+    test_physical_forced_cross();
+    test_physical_amplifier();
+    test_clearance_rejection();
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
