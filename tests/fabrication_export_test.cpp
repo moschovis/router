@@ -3,7 +3,8 @@
 // @file fabrication_export_test.cpp
 // @brief Phase 4C.2 tests: RS-274X syntax and aperture dictionary, exact
 //        G36/G37 pour regions, Excellon tools / hits / deduplication, and
-//        the full fabrication package of the routed, poured LabDIY amplifier.
+//        the full fabrication package of the routed, poured LabDIY amplifier;
+//        Phase 5C: the 2-layer package (F_Cu.gbr, layer split, via drills).
 //
 // The files are parsed back here with a minimal independent reader, so the
 // checks do not trust the writer's own bookkeeping. Units: nm, y up.
@@ -466,6 +467,79 @@ void test_package() {
                                                a.pour, kLab, a.routed.jumpers));
 }
 
+// ---------------------------------------------------------------------------
+// 5. 2-layer package (Phase 5C): F_Cu.gbr, per-layer tracks, via rings + drills
+// ---------------------------------------------------------------------------
+void test_two_layer_package() {
+    const DesignRules fab = DesignRules::for_preset(RulePreset::FabHouse);
+    const auto design = pcb::footprint::ComponentMapper{}.map(pcb::spice::parse_asc(kAmp));
+    const auto placed = pcb::placer::AutoPlacer::place(design, fab, pcb::placer::PlacerConfig::for_rules(fab));
+    const auto routed = pcb::router::BoardBridge::route(placed, fab, 2);
+    CHECK(routed.success);
+    std::vector<pcb::router::RoutePath> paths = routed.routed_paths;
+    // The amplifier routes without vias, so one synthetic net crossing
+    // layers through two vias is added: the file contents, not the
+    // geometry, are under test here.
+    pcb::router::RoutePath x;
+    x.net_name = paths.front().net_name;
+    x.vias = {Point{5'080'000, 5'080'000}, Point{7'620'000, 5'080'000}};
+    x.tracks.push_back({pcb::LayerId::from_index(0), {Point{2'540'000, 5'080'000}, Point{5'080'000, 5'080'000}}});
+    x.tracks.push_back({pcb::LayerId::from_index(1), {Point{5'080'000, 5'080'000}, Point{7'620'000, 5'080'000}}});
+    x.tracks.push_back({pcb::LayerId::from_index(0), {Point{7'620'000, 5'080'000}, Point{7'620'000, 7'620'000}}});
+    paths.push_back(x);
+
+    std::size_t top_segs = 0, bot_segs = 0, vias = 0, plated = 0, square = 0;
+    for (const auto& p : paths) {
+        vias += p.vias.size();
+        for (const auto& t : p.tracks) (t.layer.index() == 0 ? top_segs : bot_segs) += t.points.size() - 1;
+    }
+    for (const auto& c : placed.components)
+        for (const auto& pd : c.footprint().pads) {
+            plated += pd.plated ? 1 : 0;
+            square += pd.plated && pd.is_pin1_square ? 1 : 0;
+        }
+    CHECK(top_segs > 0 && bot_segs > 0 && vias == 2);
+
+    const std::filesystem::path dir = std::filesystem::current_path() / "fab_export_2layer_out";
+    std::filesystem::remove_all(dir);
+    CHECK(FabricationExporter::export_package(dir.string(), placed, paths, {}, fab, {}, 2));
+    for (const char* f : {"F_Cu.gbr", "B_Cu.gbr", "Edge_Cuts.gbr", "F_Silkscreen.gbr", "drill.drl"})
+        CHECK(std::filesystem::exists(dir / f));
+    const auto read = [&](const char* name) {
+        std::ifstream f(dir / name, std::ios::binary);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    const std::string top = read("F_Cu.gbr"), bot = read("B_Cu.gbr"), drl = read("drill.drl");
+    CHECK(top == FabricationExporter::top_copper(placed, paths, fab));
+    check_envelope(top);
+    check_envelope(bot);
+    CHECK(top.find("%TF.FileFunction,Copper,L1,Top*%") != std::string::npos);
+    CHECK(bot.find("%TF.FileFunction,Copper,L2,Bot*%") != std::string::npos);
+    const GerberStats t = scan(top), b = scan(bot);
+    // Each layer: every plated pad + every via flashed; only its own tracks drawn.
+    CHECK(t.flashes == static_cast<int>(plated + vias) && b.flashes == static_cast<int>(plated + vias));
+    CHECK(t.draws == static_cast<int>(top_segs) && b.draws == static_cast<int>(bot_segs));
+    CHECK(t.regions == 0 && b.regions == 0);  // no pour in this package
+    CHECK(top.find("C,0.800000*%") != std::string::npos);  // via ring aperture (FabHouse 0.80 mm)
+    CHECK(top.find("C,0.250000*%") != std::string::npos);  // track aperture
+    CHECK(square > 0 && top.find("R,") != std::string::npos);
+    // Drill: vias are plated holes with their own tool (0.40 mm).
+    const DrillWriter d = FabricationExporter::drill(placed, {}, paths, fab);
+    CHECK(drl == d.str());
+    CHECK(d.hit_count(fab.via_drill) == vias);
+    CHECK(d.tools().contains(fab.via_drill) && d.tools().at(fab.via_drill) >= 3);
+    CHECK(drl.find("C0.400") != std::string::npos);
+    // The 1-layer drill of the same board has no via holes.
+    CHECK(FabricationExporter::drill(placed, {}).hit_count(fab.via_drill) == 0);
+    // An unsupported layer count is refused without writing.
+    CHECK(!FabricationExporter::export_package((dir / "x").string(), placed, paths, {}, fab, {}, 3));
+    CHECK(!std::filesystem::exists(dir / "x"));
+    std::printf("  2-layer package: F_Cu %zu B (%d flashes, %d draws), B_Cu %zu B (%d draws), %zu via drills\n",
+                top.size(), t.flashes, t.draws, bot.size(), b.draws, d.hit_count(fab.via_drill));
+}
+
 }  // namespace
 
 int main() {
@@ -473,6 +547,7 @@ int main() {
     test_pour_regions();
     test_drill();
     test_package();
+    test_two_layer_package();
     if (failures == 0) std::printf("fabrication_export_test: all checks passed\n");
     else std::printf("%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;

@@ -30,6 +30,24 @@ if(NOT _multi_config AND NOT CMAKE_BUILD_TYPE)
   set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
 endif()
 
+# Standalone executables (Phase 5C): link libgcc, libstdc++ and winpthread
+# statically so autorouter.exe / junior_pcb_gui.exe start on a fresh Windows
+# machine without the MSYS2 runtime DLLs. Only system DLLs remain (KERNEL32,
+# USER32, GDI32, OPENGL32, the UCRT). Default: ON for MinGW Release builds.
+if(MINGW AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(_pcb_static_default ON)
+else()
+  set(_pcb_static_default OFF)
+endif()
+option(PCB_STATIC_LINK "Link autorouter and junior_pcb_gui fully static (-static)" ${_pcb_static_default})
+
+# pcb_link_static(<target>): applies PCB_STATIC_LINK to a shipped executable.
+function(pcb_link_static target)
+  if(PCB_STATIC_LINK)
+    target_link_options(${target} PRIVATE "$<${_gcc_like}:-static;-static-libgcc;-static-libstdc++>")
+  endif()
+endfunction()
+
 # ---------------------------------------------------------------------------
 # Compiler flags (interface targets, ανά compiler με generator expressions)
 # ---------------------------------------------------------------------------
@@ -165,8 +183,10 @@ if(PCB_BUILD_GUI)
 
   add_executable(junior_pcb_gui
     src/gui/main_gui.cpp
-    src/gui/app_window.cpp)
+    src/gui/app_window.cpp
+    src/gui/board_canvas.cpp)
   target_link_libraries(junior_pcb_gui PRIVATE gui_core imgui_glfw_gl3 pcb_warnings)
+  pcb_link_static(junior_pcb_gui)
   install(TARGETS junior_pcb_gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
@@ -175,6 +195,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(autorouter src/main.cpp)
 target_link_libraries(autorouter PRIVATE pipeline_core pcb_warnings)
+pcb_link_static(autorouter)
 
 install(TARGETS autorouter RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

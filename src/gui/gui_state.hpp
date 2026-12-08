@@ -38,6 +38,27 @@
 //   * Results of an earlier run stay visible until the next run replaces
 //     them; any change of input invalidates `pipeline_executed`.
 //
+// 1-layer deadlock (Phase 5C)
+//   A single copper layer is planar: two nets whose pins interleave cannot
+//   both be routed without crossing. A 1-layer run therefore first routes
+//   B.Cu alone (OneLayerStrategy::DetectDeadlock). If nets remain, the run
+//   stops BEFORE exporting, with PipelineRun::deadlock set; apply() raises
+//   deadlock_pending and the window opens the modal dialog. Each of its
+//   three answers is a new run with an explicit strategy
+//   (resolution_inputs()):
+//     AddWireJumpers     → OneLayerStrategy::WireJumpers (top-side links);
+//     ConvertToTwoLayers → layer_count = 2, normal 2-layer run;
+//     ExportIncomplete   → OneLayerStrategy::ExportIncomplete: the clean
+//                          nets are kept, the rest stay airwires in the
+//                          .kicad_pcb; no Gerbers (they would be unusable).
+//   Placement is deterministic (seeded annealer), so the re-run places the
+//   board exactly as the deadlocked attempt did.
+//
+//       Ready ──run (1 layer)──▶ Deadlock ──resolve(choice)──▶ Executed
+//                                   │ dismiss_deadlock()
+//                                   ▼
+//                                 Ready (nothing exported)
+//
 // Threading rules
 //   GuiState is owned by the UI thread and is never shared. The pipeline is
 //   split into snapshot() (UI thread: copies the inputs), execute_pipeline()
@@ -69,6 +90,7 @@
 #include "router/wire_jumper.hpp"
 #include "spice/circuit_graph.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -97,6 +119,16 @@ struct PipelineGate {
     std::string   message;  ///< human-readable explanation, empty if allowed
 };
 
+/// @brief How a 1-layer run handles nets B.Cu alone cannot route.
+enum class OneLayerStrategy : std::uint8_t {
+    DetectDeadlock,    ///< planar route; stop and report a deadlock (GUI default)
+    WireJumpers,       ///< WireJumperSynthesizer::route_with_jumpers()
+    ExportIncomplete,  ///< planar route; export clean nets, leave airwires
+};
+
+/// @brief The three answers of the deadlock dialog.
+enum class DeadlockResolution : std::uint8_t { AddWireJumpers, ConvertToTwoLayers, ExportIncomplete };
+
 /// @brief Board / process settings as edited in the UI.
 struct PipelineSettings {
     int                   layer_count = 2;  ///< 1 (B.Cu + wire jumpers) or 2 (F.Cu + B.Cu + vias)
@@ -123,6 +155,7 @@ struct PipelineInputs {
     spice::CircuitGraph        circuit;
     footprint::OverrideMap     overrides;
     PipelineSettings           settings;
+    OneLayerStrategy           one_layer_strategy = OneLayerStrategy::DetectDeadlock;
 };
 
 /// @brief Everything one pipeline run produced.
@@ -137,6 +170,15 @@ struct PipelineRun {
     router::JumperRoutingResult      jumper_result;    ///< 1-layer run (empty for 2 layers)
     plane::GroundPourResult          pour_result;
     PipelineOutputs                  outputs;
+
+    // The board as exported / drawn (independent of which router produced it).
+    std::vector<router::RoutePath>   board_paths;      ///< copper; LayerId per board_layer_count (see FabricationExporter)
+    std::vector<router::WireJumper>  board_jumpers;    ///< top-side wire links (1 layer)
+    int                              board_layer_count = 0;  ///< 1 or 2; 0 before routing
+    footprint::DesignRules           board_rules{};    ///< rules the board was built with (pad sizes for drawing)
+    std::vector<std::string>         unrouted_nets;    ///< sorted; drawn as airwires
+    bool                             deadlock = false;  ///< 1-layer deadlock: stopped before export
+    bool                             incomplete_export = false;  ///< exported with airwires, no Gerbers
 };
 
 /// @brief The complete GUI state (see file header for the state machine).
@@ -171,6 +213,16 @@ struct GuiState {
     bool                        pipeline_executed = false;
     bool                        routing_complete = false;
     std::string                 last_error_message;
+
+    // -- Board view and deadlock (Phase 5C) ------------------------------------------
+    std::vector<router::RoutePath>  board_paths;        ///< copper of the last run (see PipelineRun)
+    std::vector<router::WireJumper> board_jumpers;
+    int                             board_layer_count = 0;
+    footprint::DesignRules          board_rules{};
+    std::vector<std::string>        unrouted_nets;      ///< airwires of the last run
+    bool                            deadlock_pending = false;   ///< the dialog must be shown
+    bool                            incomplete_export = false;
+    std::uint64_t                   result_generation = 0;  ///< +1 per apply(): canvas cache key
 
     /// @brief Fills available_footprints. O(library size).
     GuiState();
@@ -223,7 +275,20 @@ struct GuiState {
     [[nodiscard]] PipelineSettings settings() const;
 
     /// @brief Copies the inputs for execute_pipeline(). O(circuit size).
-    [[nodiscard]] PipelineInputs snapshot() const;
+    [[nodiscard]] PipelineInputs snapshot(OneLayerStrategy strategy = OneLayerStrategy::DetectDeadlock) const;
+
+    /// @brief Inputs of the re-run answering the deadlock dialog: clears
+    ///        deadlock_pending, logs the choice and, for ConvertToTwoLayers,
+    ///        sets layer_count = 2 (see file header). O(circuit size).
+    [[nodiscard]] PipelineInputs resolution_inputs(DeadlockResolution choice);
+
+    /// @brief resolution_inputs() → execute_pipeline() → apply(), synchronously.
+    /// @return true if the re-run exported; false if no deadlock is pending,
+    ///         the gate is closed, or the run failed.
+    bool resolve_deadlock(DeadlockResolution choice);
+
+    /// @brief Closes the dialog without a re-run (nothing is exported).
+    void dismiss_deadlock();
 
     /// @brief Moves a finished run's results in and appends its log.
     void apply(PipelineRun run);
@@ -241,15 +306,21 @@ struct GuiState {
 // -- Pure functions (any thread) ----------------------------------------------------------
 
 /// @brief Runs the full pipeline on a snapshot: map → place → route (2-layer
-///        BoardBridge or 1-layer wire jumpers) → ground pour → export
-///        (.kicad_pcb always; Gerber + drill package for 1-layer boards).
-///        2-layer boards: the pour is computed on B.Cu with the vias as
-///        cutouts; the Gerber package is skipped (and logged) because
-///        FabricationExporter plots a single copper layer — the .kicad_pcb
-///        holds both layers and the vias, and KiCad can plot it.
+///        BoardBridge, or 1 layer per in.one_layer_strategy) → B.Cu ground
+///        pour → export (.kicad_pcb, plus the 1- or 2-layer Gerber + drill
+///        package unless the board is an incomplete export). A 1-layer
+///        DetectDeadlock run with unrouted nets stops before the pour and
+///        export with PipelineRun::deadlock set. 2-layer boards: the pour is
+///        computed on B.Cu with the vias as pads (cutouts / thermal reliefs).
 /// @return The results; never throws (failures go to PipelineRun::error).
 ///         Complexity: dominated by routing (see BoardBridge / PathFinder).
 [[nodiscard]] PipelineRun execute_pipeline(const PipelineInputs& in);
+
+/// @brief Airwires of the unrouted nets: per net, the Euclidean minimum
+///        spanning tree (Prim) of its absolute pad centres.
+/// @return Segments (board frame, nm). O(Σ k²) for k pads per listed net.
+[[nodiscard]] std::vector<std::array<Point, 2>> ratsnest(const placer::PlacedBoard& placed,
+                                                         const std::vector<std::string>& unrouted_nets);
 
 /// @return The manufacturing rules of a preset. O(1).
 [[nodiscard]] footprint::DesignRules rules_for(const PipelineSettings& s) noexcept;

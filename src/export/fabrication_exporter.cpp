@@ -35,6 +35,39 @@ namespace {
     return j.pad_diameter_nm > 0 ? j.pad_diameter_nm : rules.min_pad_diameter;
 }
 
+/// Is this track on B.Cu / F.Cu? (see the layer convention in the header)
+[[nodiscard]] bool on_bottom(LayerId l, int copper_layers) noexcept {
+    return copper_layers == 1 || l.index() == 1;
+}
+[[nodiscard]] bool on_top(LayerId l, int copper_layers) noexcept { return copper_layers == 2 && l.index() == 0; }
+
+/// Flashes every plated component pad (THT copper exists on both sides).
+void flash_component_pads(GerberWriter& g, const placer::PlacedBoard& placed, const footprint::DesignRules& rules) {
+    for (const placer::PlacedComponent& c : placed.components) {
+        const footprint::FootprintDef& fp = c.footprint();
+        const std::vector<Point> pos = c.absolute_pad_positions();
+        for (std::size_t i = 0; i < fp.pads.size(); ++i) {
+            const footprint::PadDef& pd = fp.pads[i];
+            if (!pd.plated) continue;  // NPTH holes have no copper
+            const Coord d = footprint::effective_pad_diameter(pd, rules);
+            if (pd.is_pin1_square) {
+                const Coord side = FabricationExporter::inscribed_square_side(d);
+                g.flash(g.rect_aperture(side, side), pos[i]);
+            } else {
+                g.flash(g.circle_aperture(d), pos[i]);
+            }
+        }
+    }
+}
+
+/// Via rings: the land the router cleared (rules.via_diameter), deduplicated.
+void flash_vias(GerberWriter& g, const std::vector<router::RoutePath>& paths, const footprint::DesignRules& rules) {
+    std::set<Point> seen;
+    for (const router::RoutePath& p : paths)
+        for (const Point v : p.vias)
+            if (seen.insert(v).second) g.flash(g.circle_aperture(rules.via_diameter), v);
+}
+
 bool write_file(const std::filesystem::path& p, const std::string& data) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);  // binary: LF line ends on every OS
     if (!f) return false;
@@ -84,44 +117,47 @@ std::string FabricationExporter::bottom_copper(const placer::PlacedBoard& placed
                                                const std::vector<router::RoutePath>& paths,
                                                const plane::GroundPourResult& pour,
                                                const footprint::DesignRules& rules,
-                                               const std::vector<router::WireJumper>& jumpers) {
-    GerberWriter g{"Copper,L1,Bot", "B.Cu bottom copper (single-sided board)"};
+                                               const std::vector<router::WireJumper>& jumpers,
+                                               int copper_layer_count) {
+    GerberWriter g{copper_layer_count == 2 ? "Copper,L2,Bot" : "Copper,L1,Bot",
+                   copper_layer_count == 2 ? "B.Cu bottom copper (2-layer board)" : "B.Cu bottom copper (single-sided board)"};
     // 1. Ground pour regions.
     for (const Box& b : pour_rectangles(pour.raster)) {
         const auto loop = rect_loop(b);
         g.region(loop);
     }
     // 2. Component pads (NPTH holes have no copper).
-    for (const placer::PlacedComponent& c : placed.components) {
-        const footprint::FootprintDef& fp = c.footprint();
-        const std::vector<Point> pos = c.absolute_pad_positions();
-        for (std::size_t i = 0; i < fp.pads.size(); ++i) {
-            const footprint::PadDef& pd = fp.pads[i];
-            if (!pd.plated) continue;
-            const Coord d = footprint::effective_pad_diameter(pd, rules);
-            if (pd.is_pin1_square) {
-                const Coord side = inscribed_square_side(d);
-                g.flash(g.rect_aperture(side, side), pos[i]);
-            } else {
-                g.flash(g.circle_aperture(d), pos[i]);
-            }
-        }
-    }
+    flash_component_pads(g, placed, rules);
     // 3. Jumper lands (a hole shared by two jumpers is flashed once).
     std::set<Point> lands;
     for (const router::WireJumper& j : jumpers)
         for (const Point p : {j.pad1, j.pad2})
             if (lands.insert(p).second) g.flash(g.circle_aperture(jumper_land(j, rules)), p);
-    // 4. Tracks.
+    // 4. Tracks on B.Cu, and via rings (a 1-layer route has no vias).
     const int track = g.circle_aperture(rules.track_width);
     for (const router::RoutePath& p : paths)
-        for (const router::TrackPolyline& t : p.tracks) g.draw(track, t.points);
+        for (const router::TrackPolyline& t : p.tracks)
+            if (on_bottom(t.layer, copper_layer_count)) g.draw(track, t.points);
+    if (copper_layer_count == 2) flash_vias(g, paths, rules);
     // 5. Thermal spokes.
     for (const plane::ThermalReliefPad& t : pour.thermal_pads)
         for (const plane::ThermalSpoke& s : t.spokes) {
             const std::array<Point, 2> seg{s.start_nm, s.end_nm};
             g.draw(g.circle_aperture(s.width_nm), seg);
         }
+    return g.str();
+}
+
+std::string FabricationExporter::top_copper(const placer::PlacedBoard& placed,
+                                            const std::vector<router::RoutePath>& paths,
+                                            const footprint::DesignRules& rules) {
+    GerberWriter g{"Copper,L1,Top", "F.Cu top copper (2-layer board)"};
+    flash_component_pads(g, placed, rules);
+    const int track = g.circle_aperture(rules.track_width);
+    for (const router::RoutePath& p : paths)
+        for (const router::TrackPolyline& t : p.tracks)
+            if (on_top(t.layer, 2)) g.draw(track, t.points);
+    flash_vias(g, paths, rules);
     return g.str();
 }
 
@@ -199,19 +235,32 @@ DrillWriter FabricationExporter::drill(const placer::PlacedBoard& placed,
     return d;
 }
 
+DrillWriter FabricationExporter::drill(const placer::PlacedBoard& placed,
+                                       const std::vector<router::WireJumper>& jumpers,
+                                       const std::vector<router::RoutePath>& paths,
+                                       const footprint::DesignRules& rules) {
+    DrillWriter d = drill(placed, jumpers);
+    for (const router::RoutePath& p : paths)
+        for (const Point v : p.vias) d.add_hole(v, rules.via_drill, true);  // plated: connects F.Cu to B.Cu
+    return d;
+}
+
 bool FabricationExporter::export_package(const std::string& output_dir, const placer::PlacedBoard& placed,
                                          const std::vector<router::RoutePath>& paths,
                                          const plane::GroundPourResult& pour, const footprint::DesignRules& rules,
-                                         const std::vector<router::WireJumper>& jumpers) {
+                                         const std::vector<router::WireJumper>& jumpers,
+                                         int copper_layer_count) {
+    if (copper_layer_count != 1 && copper_layer_count != 2) return false;
     try {
         const std::filesystem::path dir{output_dir};
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec || !std::filesystem::is_directory(dir)) return false;
-        bool ok = write_file(dir / "B_Cu.gbr", bottom_copper(placed, paths, pour, rules, jumpers));
+        bool ok = write_file(dir / "B_Cu.gbr", bottom_copper(placed, paths, pour, rules, jumpers, copper_layer_count));
+        if (copper_layer_count == 2) ok = write_file(dir / "F_Cu.gbr", top_copper(placed, paths, rules)) && ok;
         ok = write_file(dir / "Edge_Cuts.gbr", edge_cuts(placed)) && ok;
         ok = write_file(dir / "F_Silkscreen.gbr", silkscreen(placed, jumpers)) && ok;
-        ok = write_file(dir / "drill.drl", drill(placed, jumpers).str()) && ok;
+        ok = write_file(dir / "drill.drl", drill(placed, jumpers, paths, rules).str()) && ok;
         return ok;
     } catch (const std::exception&) {
         return false;  // e.g. an unresolved footprint (PlacerError) or bad_alloc

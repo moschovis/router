@@ -17,7 +17,7 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 4C.2  | Fabrication export: RS-274X Gerber, Excellon drill | `src/export/{gerber,drill}_writer.*`, `fabrication_exporter.*` | done |
 | 5A    | Native KiCad `.kicad_pcb` writer (KiCad 7/8) | `src/export/kicad_pcb_writer.*` | done |
 | 5B    | Dear ImGui GUI: state model, review table, pipeline runner | `src/gui/` | done |
-| 5C    | CLI / GUI export integration (Gerber, drill, KiCad) | planned |        |
+| 5C    | Board canvas, 1-layer deadlock dialog, 2-layer Gerber/drill, static build | `src/gui/`, `src/export/fabrication_exporter.*` | done |
 
 ## Quality standard (required for every commit, and for Phases 3, 4 and 5)
 
@@ -70,12 +70,15 @@ Phase-specific topics that must be documented this way:
     names and numbers, KiCad 7 / 8 compatibility);
   - the nm (y up) to mm (y down) conversion and how footprint rotation is
     applied to local pad positions.
-- **Phase 5B (Dear ImGui GUI):**
+- **Phase 5B / 5C (Dear ImGui GUI):**
   - the frame and loop model;
   - which state is owned where;
   - how the review lock (`MappedDesign::has_unconfirmed_components`) gates
     export;
   - the threading rules between the UI and the router.
+  - the board canvas projection (nm, y up to pixels, y down), ImDrawList
+    clipping and what is cached between frames;
+  - the 1-layer deadlock dialog: when it opens and what each answer runs.
 
 ### 3. Zero warnings, all tests passing
 
@@ -96,6 +99,12 @@ The desktop GUI (`junior_pcb_gui`) is built by default and downloads GLFW 3.4
 and Dear ImGui 1.91.5 at configure time (pinned by SHA-256). On headless or
 offline machines configure with `-DPCB_BUILD_GUI=OFF`: the GUI logic
 (`gui_core`) and `gui_logic_test` are still built and tested.
+
+`PCB_STATIC_LINK` (default ON for MinGW Release builds) links `autorouter`
+and `junior_pcb_gui` with `-static -static-libgcc -static-libstdc++`, so the
+executables need no MSYS2 runtime DLLs. Check with
+`objdump -p build/junior_pcb_gui.exe | grep "DLL Name"`: only Windows system
+DLLs may remain.
 
 ### 4. Documentation-only changes
 

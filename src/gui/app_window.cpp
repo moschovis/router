@@ -140,9 +140,14 @@ int AppWindow::run() {
 
 void AppWindow::start_pipeline() {
     if (job_.valid() || !state_.pipeline_gate().allowed) return;
+    start_pipeline(state_.snapshot());
+}
+
+void AppWindow::start_pipeline(PipelineInputs inputs) {
+    if (job_.valid()) return;
     state_.log("Pipeline queued on a worker thread...");
     // The lambda owns its copy of the inputs: the worker never sees GuiState.
-    job_ = std::async(std::launch::async, [in = state_.snapshot()] { return execute_pipeline(in); });
+    job_ = std::async(std::launch::async, [in = std::move(inputs)] { return execute_pipeline(in); });
 }
 
 void AppWindow::poll_pipeline() {
@@ -182,16 +187,74 @@ void AppWindow::draw_frame() {
     ImGui::BeginChild("right", ImVec2(0, 0));
     const float table_h = std::floor(ImGui::GetContentRegionAvail().y * 0.58f);
     ImGui::BeginChild("review", ImVec2(0, table_h), ImGuiChildFlags_Borders);
-    ImGui::BeginDisabled(running);
-    draw_review_table();
-    ImGui::EndDisabled();
+    // A new result switches to the board once; afterwards the user's tab
+    // choice is kept (SetSelected only on that one frame).
+    const bool new_board = state_.result_generation != shown_generation_ && state_.placed_board.width_nm > 0;
+    shown_generation_ = state_.result_generation;
+    if (ImGui::BeginTabBar("views")) {
+        if (ImGui::BeginTabItem("Component Review")) {
+            ImGui::BeginDisabled(running);
+            draw_review_table();
+            ImGui::EndDisabled();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Board View", nullptr, new_board ? ImGuiTabItemFlags_SetSelected : 0)) {
+            canvas_.draw(state_);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
     ImGui::EndChild();
     ImGui::BeginChild("console", ImVec2(0, 0), ImGuiChildFlags_Borders);
     draw_log_console();
     ImGui::EndChild();
     ImGui::EndChild();
 
+    draw_deadlock_dialog();
     ImGui::End();
+}
+
+void AppWindow::draw_deadlock_dialog() {
+    static constexpr const char* kTitle = "1-Layer Routing Deadlock";
+    // Opened once per deadlock result: OpenPopup on the frame the flag is
+    // first seen, then BeginPopupModal keeps it up until an answer closes it.
+    if (state_.deadlock_pending && !job_.valid() && !ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(kTitle, nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(
+        "A single copper layer is planar: tracks cannot cross. When the pins of two nets interleave around "
+        "each other, one of them has no path on B.Cu alone, however the tracks are arranged.");
+    ImGui::Spacing();
+    ImGui::TextColored(kOrange, "%zu net(s) could not be routed: ", state_.unrouted_nets.size());
+    ImGui::SameLine(0.0f, 0.0f);
+    std::string nets;
+    for (std::size_t i = 0; i < state_.unrouted_nets.size(); ++i) nets += (i ? ", " : "") + state_.unrouted_nets[i];
+    ImGui::TextUnformatted(nets.c_str());
+    ImGui::Spacing();
+    ImGui::TextColored(kDim, "The green airwires in the Board View show the missing connections.");
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+
+    const ImVec2 wide{-FLT_MIN, 34.0f};
+    std::optional<DeadlockResolution> choice;
+    if (ImGui::Button("[ Add Wire Jumpers (Recommended for Lab) ]", wide)) choice = DeadlockResolution::AddWireJumpers;
+    ImGui::TextColored(kDim, "  Bridges crossings with straight top-side wire links on the 2.54 mm grid; stays single-sided.");
+    if (ImGui::Button("[ Convert to 2 Copper Layers ]", wide)) choice = DeadlockResolution::ConvertToTwoLayers;
+    ImGui::TextColored(kDim, "  Re-routes on F.Cu + B.Cu with vias (needs a double-sided board or a fab house).");
+    if (ImGui::Button("[ Export Incomplete ]", wide)) choice = DeadlockResolution::ExportIncomplete;
+    ImGui::TextColored(kDim, "  Keeps the routed tracks; the rest stay airwires in the .kicad_pcb. No Gerbers.");
+    ImGui::Spacing();
+    if (ImGui::SmallButton("Cancel")) {
+        state_.dismiss_deadlock();
+        ImGui::CloseCurrentPopup();
+    }
+    if (choice) {
+        start_pipeline(state_.resolution_inputs(*choice));  // clears deadlock_pending
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void AppWindow::draw_schematic_section() {
@@ -376,19 +439,21 @@ void AppWindow::draw_pipeline_section() {
     const placer::PlacedBoard& pb = s.placed_board;
     ImGui::Text("Board: %.2f x %.2f mm, %zu parts", static_cast<double>(pb.width_nm) / 1e6,
                 static_cast<double>(pb.height_nm) / 1e6, pb.components.size());
-    if (!s.routing_result.routed_paths.empty()) {  // 2-layer run
-        const router::RoutingResult& r = s.routing_result;
-        ImGui::Text("Wire length: %.1f mm, vias: %zu", static_cast<double>(r.total_wirelength_nm) / 1e6, r.via_count);
+    std::int64_t wire = 0;
+    std::size_t vias = 0;
+    for (const router::RoutePath& p : s.board_paths) {
+        wire += p.length_nm;
+        vias += p.vias.size();
     }
-    if (s.jumper_result.physical) {
-        const router::JumperRoutingResult& j = s.jumper_result;
-        ImGui::Text("Wire length: %.1f mm, jumpers: %zu", static_cast<double>(j.total_wirelength_nm) / 1e6,
-                    j.jumpers.size());
-    }
+    ImGui::Text("%d-layer: wire %.1f mm, vias: %zu, jumpers: %zu", s.board_layer_count,
+                static_cast<double>(wire) / 1e6, vias, s.board_jumpers.size());
     if (s.pour_result.has_ground_net)
         ImGui::Text("Ground pour: %.1f mm^2, %d thermal reliefs",
                     static_cast<double>(s.pour_result.total_pour_area_nm2) / 1e12, s.pour_result.thermal_pad_count);
-    ImGui::TextColored(s.routing_complete ? kGreen : kOrange, s.routing_complete ? "Routing complete" : "Routing incomplete (see log)");
+    ImGui::TextColored(s.routing_complete ? kGreen : kOrange, "%s",
+                       s.routing_complete      ? "Routing complete"
+                       : s.incomplete_export   ? "Exported incomplete: airwires remain (no Gerbers)"
+                                               : "Routing incomplete (see log)");
     ImGui::PushTextWrapPos(0.0f);
     if (s.outputs.kicad_written) ImGui::TextColored(kDim, "%s", s.outputs.kicad_pcb.string().c_str());
     if (s.outputs.fabrication_written) ImGui::TextColored(kDim, "%s", s.outputs.fabrication_dir.string().c_str());

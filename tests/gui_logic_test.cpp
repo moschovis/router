@@ -4,18 +4,24 @@
 // @brief Phase 5B tests of the GUI logic without a window: review-table
 //        overrides, the review lock gating the pipeline, settings snapping,
 //        and the full pipeline run from a raw GuiState on the benchmark
-//        amplifier (2-layer and 1-layer), checking the files it writes.
+//        amplifier, checking the files it writes; Phase 5C: 2-layer Gerber
+//        packages, the 1-layer deadlock and its three resolutions, the
+//        canvas projection (pan / zoom / fit) and the ratsnest airwires.
 //
 // Links gui_core only (no ImGui / OpenGL), so it runs on headless CI. The
 // schematic is written to a temporary directory; outputs land in its
 // "output/" subfolder, exactly as in the GUI. Units: mm in settings, nm in results.
+#include "gui/canvas_view.hpp"
 #include "gui/gui_state.hpp"
+#include "placer/auto_placer.hpp"
 #include "sexpr.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -267,6 +273,22 @@ void check_kicad(const fs::path& file, std::size_t vias, bool zone) {
     }
 }
 
+/// The Gerber files of a package are complete RS-274X files; drill ends with M30.
+void check_package(const fs::path& fab, bool top) {
+    for (const char* f : {"B_Cu.gbr", "Edge_Cuts.gbr", "F_Silkscreen.gbr"}) {
+        const std::string g = slurp(fab / f);
+        CHECK(g.find("%FSLAX46Y46*%") != std::string::npos);
+        CHECK(g.size() >= 5 && g.compare(g.size() - 5, 5, "M02*\n") == 0);
+    }
+    CHECK(fs::exists(fab / "F_Cu.gbr") == top);
+    if (top) {
+        const std::string g = slurp(fab / "F_Cu.gbr");
+        CHECK(g.find("Copper,L1,Top") != std::string::npos && g.size() >= 5 && g.compare(g.size() - 5, 5, "M02*\n") == 0);
+    }
+    const std::string drl = slurp(fab / "drill.drl");
+    CHECK(drl.size() >= 4 && drl.compare(drl.size() - 4, 4, "M30\n") == 0);
+}
+
 void test_end_to_end(const fs::path& dir) {
     GuiState s;  // defaults: 2 layers, LabDIY, M3 holes, automatic size
     CHECK(s.layer_count == 2 && s.rule_preset == pcb::footprint::RulePreset::LabDIY);
@@ -274,62 +296,32 @@ void test_end_to_end(const fs::path& dir) {
     confirm_all(s);
     CHECK(s.pipeline_gate().allowed);
 
-    // 2-layer: BoardBridge route, B.Cu pour around vias, .kicad_pcb only.
+    // 2-layer: route, B.Cu pour around vias, .kicad_pcb AND the full
+    // 2-layer Gerber + drill package (Phase 5C).
+    const std::uint64_t gen0 = s.result_generation;
     CHECK(s.run_pipeline());
-    CHECK(s.pipeline_executed && s.last_error_message.empty());
+    CHECK(s.result_generation == gen0 + 1);
+    CHECK(s.pipeline_executed && s.last_error_message.empty() && !s.deadlock_pending);
     CHECK(s.placed_board.components.size() == s.mapped_design.components.size());
     CHECK(s.placed_board.mounting_hole_count == 4);
-    CHECK(!s.routing_result.routed_paths.empty() && !s.jumper_result.physical);
+    CHECK(s.board_layer_count == 2 && !s.board_paths.empty() && s.board_jumpers.empty());
     CHECK(s.pour_result.has_ground_net && s.pour_result.total_pour_area_nm2 > 0);
-    CHECK(s.outputs.output_dir == dir / "output");
     CHECK(s.outputs.kicad_pcb == dir / "output" / "amp.kicad_pcb" && s.outputs.kicad_written);
-    CHECK(!s.outputs.fabrication_written);
+    CHECK(s.outputs.fabrication_written && s.outputs.fabrication_dir == dir / "output" / "fabrication");
     check_kicad(s.outputs.kicad_pcb, s.routing_result.via_count, true);
-    CHECK(log_contains(s, "vias") && log_contains(s, "Wrote ") && log_contains(s, "Gerber package skipped"));
-    const std::size_t vias2 = s.routing_result.via_count;
-    std::printf("  2-layer: %s, %.1f mm wire, %zu vias, routing %s\n", s.outputs.kicad_pcb.filename().string().c_str(),
-                static_cast<double>(s.routing_result.total_wirelength_nm) / 1e6, vias2,
+    check_package(s.outputs.fabrication_dir, true);
+    CHECK(log_contains(s, "2-layer Gerber + drill package"));
+    std::printf("  2-layer: %s + F_Cu/B_Cu Gerbers, %.1f mm wire, %zu vias, routing %s\n",
+                s.outputs.kicad_pcb.filename().string().c_str(),
+                static_cast<double>(s.routing_result.total_wirelength_nm) / 1e6, s.routing_result.via_count,
                 s.routing_complete ? "complete" : "INCOMPLETE");
 
-    // Changing an input invalidates the results until the next run.
-    s.layer_count = 1;
-    CHECK(s.clear_override(s.overrides.begin()->first));
-    CHECK(!s.pipeline_executed);
-    confirm_all(s);
-
-    // 1-layer: wire jumpers, pour, .kicad_pcb + Gerber/drill package.
-    CHECK(s.run_pipeline());
-    CHECK(s.pipeline_executed && s.routing_complete);
-    CHECK(s.jumper_result.physical && s.routing_result.routed_paths.empty());
-    check_kicad(s.outputs.kicad_pcb, 0, true);
-    CHECK(s.outputs.fabrication_written && s.outputs.fabrication_dir == dir / "output" / "fabrication");
-    for (const char* f : {"B_Cu.gbr", "Edge_Cuts.gbr", "F_Silkscreen.gbr"}) {
-        const std::string g = slurp(s.outputs.fabrication_dir / f);
-        CHECK(g.find("%FSLAX46Y46*%") != std::string::npos);
-        CHECK(g.size() >= 5 && g.compare(g.size() - 5, 5, "M02*\n") == 0);  // complete file
-    }
-    const std::string drl = slurp(s.outputs.fabrication_dir / "drill.drl");
-    CHECK(drl.size() >= 4 && drl.compare(drl.size() - 4, 4, "M30\n") == 0);
-    CHECK(log_contains(s, "wire jumpers") && log_contains(s, "mm^2") && log_contains(s, "fabrication"));
-    // Every log line carries a "[HH:MM:SS] " timestamp.
-    bool stamped = true;
-    for (const std::string& l : s.log_messages) stamped &= l.size() > 11 && l[0] == '[' && l[3] == ':' && l[9] == ']';
-    CHECK(stamped);
-    std::printf("  1-layer: %zu jumpers, pour %.1f mm^2, Gerbers + drill in %s\n", s.jumper_result.jumpers.size(),
-                static_cast<double>(s.pour_result.total_pour_area_nm2) / 1e12,
-                s.outputs.fabrication_dir.filename().string().c_str());
-
-    // FabHouse 2-layer: the router uses vias; they reach the file and the
-    // B.Cu pour treats them as pads (cutouts / thermal reliefs).
-    s.layer_count = 2;
+    // FabHouse 2-layer: vias (if any) reach the file and the drill.
     s.rule_preset = pcb::footprint::RulePreset::FabHouse;
     CHECK(s.run_pipeline());
-    CHECK(s.pipeline_executed && s.pour_result.has_ground_net);
     check_kicad(s.outputs.kicad_pcb, s.routing_result.via_count, true);
-    std::size_t via_reliefs = 0;
-    for (const auto& t : s.pour_result.thermal_pads) via_reliefs += t.component_ref.rfind("$VIA", 0) == 0 ? 1 : 0;
-    std::printf("  FabHouse 2-layer: %zu vias (%zu GND vias with thermal reliefs), routing %s\n",
-                s.routing_result.via_count, via_reliefs, s.routing_complete ? "complete" : "INCOMPLETE");
+    check_package(s.outputs.fabrication_dir, true);
+    s.rule_preset = pcb::footprint::RulePreset::LabDIY;
 
     // The 2-layer B.Cu pour board: one netted pad per via, B.Cu tracks only.
     std::vector<pcb::router::RoutePath> paths(1);
@@ -346,6 +338,160 @@ void test_end_to_end(const fs::path& dir) {
     CHECK(bottom[0].vias.empty());
 }
 
+// ---------------------------------------------------------------------------
+// 4. 1-layer deadlock and its three resolutions
+// ---------------------------------------------------------------------------
+/// A LabDIY 1-layer state on the amplifier, run once: it deadlocks.
+GuiState deadlocked(const fs::path& dir) {
+    GuiState s;
+    s.layer_count = 1;
+    CHECK(s.load_schematic((dir / "amp.asc").string()));
+    confirm_all(s);
+    fs::remove_all(dir / "output");
+    CHECK(!s.run_pipeline());  // stopped before export: not an error, a question
+    CHECK(s.deadlock_pending && !s.pipeline_executed && s.last_error_message.empty());
+    CHECK(!s.unrouted_nets.empty() && s.board_layer_count == 1);
+    CHECK(!fs::exists(dir / "output" / "amp.kicad_pcb"));  // nothing written yet
+    CHECK(log_contains(s, "deadlock"));
+    return s;
+}
+
+void test_deadlock(const fs::path& dir) {
+    // The deadlocked attempt is drawable: placed board, clean copper, airwires.
+    {
+        GuiState s = deadlocked(dir);
+        const auto wires = pcb::gui::ratsnest(s.placed_board, s.unrouted_nets);
+        CHECK(!wires.empty());
+        for (const std::string& n : s.unrouted_nets)
+            for (const auto& p : s.board_paths) CHECK(p.net_name != n);  // no copper of a failed net
+        // No pending deadlock => nothing to resolve; dismissing clears it.
+        s.dismiss_deadlock();
+        CHECK(!s.deadlock_pending && !s.resolve_deadlock(pcb::gui::DeadlockResolution::AddWireJumpers));
+        std::printf("  deadlock: %zu unrouted net(s) (%s...), %zu airwire(s)\n", s.unrouted_nets.size(),
+                    s.unrouted_nets.front().c_str(), wires.size());
+    }
+    // Option 1: wire jumpers -> complete single-sided board + 1-layer package.
+    {
+        GuiState s = deadlocked(dir);
+        CHECK(s.resolve_deadlock(pcb::gui::DeadlockResolution::AddWireJumpers));
+        CHECK(s.pipeline_executed && s.routing_complete && !s.deadlock_pending && s.layer_count == 1);
+        CHECK(!s.board_jumpers.empty() && s.board_layer_count == 1 && s.unrouted_nets.empty());
+        CHECK(s.jumper_result.physical && s.jumper_result.jumpers.size() == s.board_jumpers.size());
+        check_kicad(s.outputs.kicad_pcb, 0, true);
+        CHECK(s.outputs.fabrication_written);
+        check_package(s.outputs.fabrication_dir, false);
+        CHECK(slurp(s.outputs.kicad_pcb).find("junior_circuits:WireJumper") != std::string::npos);
+        // Every log line carries a "[HH:MM:SS] " timestamp.
+        bool stamped = true;
+        for (const std::string& l : s.log_messages) stamped &= l.size() > 11 && l[0] == '[' && l[3] == ':' && l[9] == ']';
+        CHECK(stamped);
+        std::printf("  -> jumpers: %zu wire links, pour %.1f mm^2, 1-layer package\n", s.board_jumpers.size(),
+                    static_cast<double>(s.pour_result.total_pour_area_nm2) / 1e12);
+    }
+    // Option 2: convert to 2 layers -> setting switched, complete 2-layer package.
+    {
+        GuiState s = deadlocked(dir);
+        CHECK(s.resolve_deadlock(pcb::gui::DeadlockResolution::ConvertToTwoLayers));
+        CHECK(s.layer_count == 2 && s.board_layer_count == 2 && s.pipeline_executed && s.routing_complete);
+        CHECK(s.board_jumpers.empty());
+        check_package(s.outputs.fabrication_dir, true);
+        std::printf("  -> 2 layers: %zu vias, routing complete\n", s.routing_result.via_count);
+    }
+    // Option 3: export incomplete -> .kicad_pcb with airwires, no Gerbers.
+    {
+        GuiState s = deadlocked(dir);
+        const auto unrouted = s.unrouted_nets;
+        CHECK(s.resolve_deadlock(pcb::gui::DeadlockResolution::ExportIncomplete));
+        CHECK(s.pipeline_executed && !s.routing_complete && s.incomplete_export && s.layer_count == 1);
+        CHECK(s.unrouted_nets == unrouted);  // same deterministic placement and planar route
+        CHECK(s.outputs.kicad_written && !s.outputs.fabrication_written);
+        CHECK(!fs::exists(s.outputs.fabrication_dir / "B_Cu.gbr"));
+        check_kicad(s.outputs.kicad_pcb, 0, true);
+        // The failed nets have no copper in the file, but their pads keep
+        // their nets, so KiCad shows the open connections as ratsnest.
+        const test_sexpr::Node root = test_sexpr::parse(slurp(s.outputs.kicad_pcb));
+        std::set<std::string> seg_nets, pad_nets;
+        std::map<std::string, std::string> id_to_name;
+        for (const auto* n : root.children("net")) id_to_name[n->kids.at(1).atom] = n->kids.at(2).atom;
+        for (const auto* sg : root.children("segment")) seg_nets.insert(id_to_name[sg->child("net")->kids.at(1).atom]);
+        for (const auto* fp : root.children("footprint"))
+            for (const auto* pad : fp->children("pad"))
+                if (const auto* n = pad->child("net")) pad_nets.insert(n->kids.at(2).atom);
+        for (const std::string& n : unrouted) {
+            CHECK(!seg_nets.contains(n));
+            CHECK(pad_nets.contains(n));
+        }
+        CHECK(!seg_nets.empty());  // the clean nets were kept
+        CHECK(log_contains(s, "Gerber package withheld"));
+        std::printf("  -> incomplete: %zu routed nets kept, %zu left as airwires, no Gerbers\n", seg_nets.size(),
+                    unrouted.size());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Canvas projection (ViewTransform) and airwires
+// ---------------------------------------------------------------------------
+void test_canvas_view() {
+    using pcb::gui::CanvasPt;
+    using pcb::gui::ViewTransform;
+    ViewTransform v;
+    // Fit a 50 x 25 mm board into 540 x 290 px with 20 px margins: width-bound
+    // (500 px / 50 mm = 10 px/mm), centred, y flipped.
+    v.fit(50'000'000, 25'000'000, 540.0, 290.0, 20.0);
+    CHECK(std::fabs(v.scale - 1e-5) < 1e-12);
+    const CanvasPt bl = v.to_canvas({0, 0}), tr = v.to_canvas({50'000'000, 25'000'000});
+    CHECK(std::fabs(bl.x - 20.0) < 1e-6 && std::fabs(tr.x - 520.0) < 1e-6);
+    CHECK(std::fabs(bl.y - 270.0) < 1e-6 && std::fabs(tr.y - 20.0) < 1e-6);  // board y up = screen up
+    // Round trip board -> canvas -> board is exact to the nm.
+    const pcb::Point p{12'345'678, 9'876'543};
+    CHECK(v.to_board(v.to_canvas(p)) == p);
+    // Zoom about the cursor keeps the board point under it.
+    const CanvasPt c{333.0, 111.0};
+    const pcb::Point under = v.to_board(c);
+    v.zoom_at(c, 1.2 * 1.2 * 1.2);
+    CHECK(std::fabs(v.scale - 1e-5 * 1.728) < 1e-12);
+    const CanvasPt again = v.to_canvas(under);
+    CHECK(std::fabs(again.x - c.x) < 1e-3 && std::fabs(again.y - c.y) < 1e-3);
+    // Pan moves everything by the drag delta; zoom is clamped.
+    const CanvasPt before = v.to_canvas(p);
+    v.pan(15.0, -7.0);
+    const CanvasPt after = v.to_canvas(p);
+    CHECK(std::fabs(after.x - before.x - 15.0) < 1e-9 && std::fabs(after.y - before.y + 7.0) < 1e-9);
+    v.zoom_at(c, 1e12);
+    CHECK(v.scale == ViewTransform::kMaxScale);
+    v.zoom_at(c, 1e-30);
+    CHECK(v.scale == ViewTransform::kMinScale);
+    const ViewTransform keep = v;
+    v.fit(0, 10, 100, 100);  // degenerate: unchanged
+    CHECK(v.scale == keep.scale && v.ox == keep.ox && v.oy == keep.oy);
+}
+
+void test_ratsnest(const fs::path& dir) {
+    GuiState s;
+    CHECK(s.load_schematic((dir / "amp.asc").string()));
+    confirm_all(s);
+    pcb::placer::PlacedBoard placed;
+    {
+        const auto in = s.snapshot();
+        placed = pcb::placer::AutoPlacer::place(s.mapped_design, pcb::gui::rules_for(in.settings),
+                                                pcb::gui::placer_config_for(in.settings));
+    }
+    // Airwires of every net: a spanning tree per net (pads − 1 edges each).
+    std::map<std::string, std::size_t> pads_per_net;
+    for (const auto& c : placed.components)
+        for (const auto& [pad, net] : c.component.pad_nets) ++pads_per_net[placed.net_name(net)];
+    std::vector<std::string> all;
+    std::size_t expected = 0;
+    for (const auto& [name, k] : pads_per_net) {
+        all.push_back(name);
+        expected += k - 1;
+    }
+    const auto wires = pcb::gui::ratsnest(placed, all);
+    CHECK(wires.size() == expected);
+    CHECK(pcb::gui::ratsnest(placed, {}).empty());
+    CHECK(pcb::gui::ratsnest(placed, {"NO_SUCH_NET"}).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +499,9 @@ int main() {
     test_overrides(dir);
     test_gate(dir);
     test_end_to_end(dir);
+    test_deadlock(dir);
+    test_canvas_view();
+    test_ratsnest(dir);
     fs::remove_all(dir);
     if (failures == 0) std::printf("gui_logic_test: all checks passed\n");
     else std::printf("%d check(s) failed\n", failures);

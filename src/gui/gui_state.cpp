@@ -14,11 +14,15 @@
 #include "spice/asc_parser.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <exception>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -162,34 +166,70 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
             std::to_string(r.placed_board.mounting_hole_count) + " M3 holes (" + std::to_string(static_cast<long>(ms())) +
             " ms)");
 
-        // 3./4. Routing, 5. ground pour.
-        const std::vector<router::RoutePath>* paths = nullptr;
-        const std::vector<router::WireJumper>* jumpers = nullptr;
+        // 3./4. Routing. Each branch fills the exported copper (board_paths,
+        // board_jumpers), the nets left unrouted, and the 1-layer board +
+        // layer-0 tracks the B.Cu ground pour is computed on.
+        r.board_layer_count = s.layer_count;
+        r.board_rules = rules;
+        std::vector<router::RoutePath> pour_tracks;
+        Board pour_board;
+        bool fabricate = true;  // false: incomplete board, no Gerber package
         if (s.layer_count == 2) {
             r.routing_result = router::BoardBridge::route(r.placed_board, rules, 2);
             const router::RoutingResult& rr = r.routing_result;
-            r.routing_complete = rr.success;
-            paths = &rr.routed_paths;
             log("Routed 2 layers: " + std::to_string(rr.routed_paths.size()) + "/" + std::to_string(rr.routable_nets) +
                 " nets, wire length " + fmt_mm(rr.total_wirelength_nm, 1) + " mm, " + std::to_string(rr.via_count) +
                 " vias, " + std::to_string(rr.iterations) + " iterations (" + std::to_string(static_cast<long>(ms())) +
                 " ms)");
-            if (!rr.success) log("WARNING: unrouted / conflicted nets: " + join(rr.unrouted_net_names));
-            std::vector<router::RoutePath> bottom;
-            const Board pour_board = two_layer_pour_board(r.placed_board, rules, rr.routed_paths, bottom);
-            r.pour_result = plane::GroundPourEngine::generate(pour_board, bottom, rules);
-        } else {
+            r.board_paths = rr.routed_paths;
+            r.unrouted_nets = rr.unrouted_net_names;
+            pour_board = two_layer_pour_board(r.placed_board, rules, rr.routed_paths, pour_tracks);
+        } else if (in.one_layer_strategy == OneLayerStrategy::WireJumpers) {
             r.jumper_result = router::WireJumperSynthesizer::route_with_jumpers(r.placed_board, rules);
             const router::JumperRoutingResult& jr = r.jumper_result;
-            r.routing_complete = jr.success;
-            paths = &jr.bottom_layer_paths;
-            jumpers = &jr.jumpers;
-            log("Routed 1 layer (B.Cu): wire length " + fmt_mm(jr.total_wirelength_nm, 1) + " mm, 0 vias, " +
-                std::to_string(jr.jumpers.size()) + " wire jumpers (" + fmt_mm(jr.total_jumper_length_nm, 1) +
-                " mm of wire) (" + std::to_string(static_cast<long>(ms())) + " ms)");
-            if (!jr.success) log("WARNING: unrouted nets: " + join(jr.unrouted_net_names));
-            r.pour_result = plane::GroundPourEngine::generate(jr.physical_board, jr.bottom_layer_paths, rules);
+            log("Routed 1 layer (B.Cu) with wire jumpers: wire length " + fmt_mm(jr.total_wirelength_nm, 1) +
+                " mm, 0 vias, " + std::to_string(jr.jumpers.size()) + " wire jumpers (" +
+                fmt_mm(jr.total_jumper_length_nm, 1) + " mm of wire) (" + std::to_string(static_cast<long>(ms())) +
+                " ms)");
+            r.board_paths = jr.bottom_layer_paths;
+            r.board_jumpers = jr.jumpers;
+            r.unrouted_nets = jr.unrouted_net_names;
+            pour_board = jr.physical_board;
+            pour_tracks = jr.bottom_layer_paths;
+        } else {
+            // Planar attempt on B.Cu alone, capped like the jumper planner's
+            // step 1: a deadlocked 1-layer PathFinder only grinds on.
+            router::RoutingConfig cfg;
+            cfg.max_iterations = router::JumperConfig{}.planar_max_iterations;
+            r.routing_result = router::BoardBridge::route(r.placed_board, rules, 1, cfg);
+            const router::RoutingResult& rr = r.routing_result;
+            log("Routed 1 layer (B.Cu): " + std::to_string(rr.routed_paths.size() - rr.conflicted_net_names.size()) +
+                "/" + std::to_string(rr.routable_nets) + " nets clean, wire length " +
+                fmt_mm(rr.total_wirelength_nm, 1) + " mm (" + std::to_string(static_cast<long>(ms())) + " ms)");
+            // A conflicted net's copper overlaps a foreign net (a short):
+            // only clean nets are kept as copper, the rest become airwires.
+            const std::set<std::string> conflicted(rr.conflicted_net_names.begin(), rr.conflicted_net_names.end());
+            for (const router::RoutePath& p : rr.routed_paths)
+                if (!conflicted.contains(p.net_name)) r.board_paths.push_back(p);
+            r.unrouted_nets = rr.unrouted_net_names;
+            if (!rr.success && in.one_layer_strategy == OneLayerStrategy::DetectDeadlock) {
+                // Stop here: the user picks the way out (modal dialog).
+                r.deadlock = true;
+                log("WARNING: 1-layer routing deadlock: " + std::to_string(r.unrouted_nets.size()) +
+                    " net(s) cannot be routed without crossing other tracks: " + join(r.unrouted_nets));
+                log("Choose: add wire jumpers, convert to 2 copper layers, or export incomplete");
+                r.pour_result = {};
+                return r;
+            }
+            fabricate = rr.success;
+            pour_board = router::BoardBridge::to_board(r.placed_board, rules, 1);
+            pour_tracks = r.board_paths;
         }
+        r.routing_complete = r.unrouted_nets.empty();
+        if (!r.routing_complete) log("WARNING: unrouted nets (airwires): " + join(r.unrouted_nets));
+
+        // 5. Ground pour on B.Cu.
+        r.pour_result = plane::GroundPourEngine::generate(pour_board, pour_tracks, rules);
         const plane::GroundPourResult& pr = r.pour_result;
         if (pr.has_ground_net)
             log("Ground pour on B.Cu (net \"" + pr.ground_net_name + "\"): " +
@@ -207,22 +247,25 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
         std::filesystem::create_directories(o.output_dir, ec);
         if (ec) throw std::runtime_error("cannot create " + o.output_dir.string() + ": " + ec.message());
         o.kicad_pcb = o.output_dir / (asc.stem().string() + ".kicad_pcb");
-        static const std::vector<router::WireJumper> kNoJumpers;
-        o.kicad_written = exporter::KiCadPcbWriter::write(o.kicad_pcb.string(), r.placed_board, *paths, rules, pr,
-                                                          jumpers ? *jumpers : kNoJumpers, s.layer_count);
+        o.kicad_written = exporter::KiCadPcbWriter::write(o.kicad_pcb.string(), r.placed_board, r.board_paths, rules,
+                                                          pr, r.board_jumpers, s.layer_count);
         log(o.kicad_written ? "Wrote " + o.kicad_pcb.string() : "ERROR: could not write " + o.kicad_pcb.string());
-        if (s.layer_count == 1) {
-            o.fabrication_dir = o.output_dir / "fabrication";
+        o.fabrication_dir = o.output_dir / "fabrication";
+        if (fabricate) {
             o.fabrication_written = exporter::FabricationExporter::export_package(
-                o.fabrication_dir.string(), r.placed_board, *paths, pr, rules, *jumpers);
-            log(o.fabrication_written ? "Wrote Gerber + drill package to " + o.fabrication_dir.string()
+                o.fabrication_dir.string(), r.placed_board, r.board_paths, pr, rules, r.board_jumpers, s.layer_count);
+            log(o.fabrication_written ? "Wrote " + std::to_string(s.layer_count) + "-layer Gerber + drill package to " +
+                                            o.fabrication_dir.string()
                                       : "ERROR: could not write the fabrication package to " + o.fabrication_dir.string());
         } else {
-            // FabricationExporter plots one copper layer (B.Cu) and no vias;
-            // a 2-layer package from it would be wrong, so none is written.
-            log("Gerber package skipped for 2-layer boards (single-sided exporter); plot the .kicad_pcb in KiCad");
+            // Gerbers of a board with open connections would manufacture a
+            // non-working PCB; the .kicad_pcb keeps the airwires so the
+            // routing can be finished in KiCad.
+            log("Incomplete board: Gerber package withheld; finish the airwires in KiCad (" +
+                o.kicad_pcb.filename().string() + ")");
         }
-        r.success = o.kicad_written && (s.layer_count == 2 || o.fabrication_written);
+        r.incomplete_export = !fabricate;
+        r.success = o.kicad_written && (!fabricate || o.fabrication_written);
         if (!r.success) r.error = "export failed (see log)";
         log(std::string{r.success ? "Pipeline finished" : "Pipeline finished with errors"} + " in " +
             std::to_string(static_cast<long>(ms())) + " ms");
@@ -232,6 +275,48 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
         log(std::string{"ERROR: "} + e.what());
     }
     return r;
+}
+
+std::vector<std::array<Point, 2>> ratsnest(const placer::PlacedBoard& placed,
+                                           const std::vector<std::string>& unrouted_nets) {
+    std::vector<std::array<Point, 2>> out;
+    if (unrouted_nets.empty()) return out;
+    const std::set<std::string> wanted(unrouted_nets.begin(), unrouted_nets.end());
+    std::map<std::string, std::vector<Point>> pins;  // net name → absolute pad centres
+    for (const placer::PlacedComponent& c : placed.components) {
+        if (!c.component.is_resolved()) continue;
+        const auto& pads = c.footprint().pads;
+        const std::vector<Point> pos = c.absolute_pad_positions();
+        for (std::size_t i = 0; i < pads.size(); ++i) {
+            const spice::NetId n = c.component.net_of_pad(pads[i].pin);
+            if (!n.valid()) continue;
+            const std::string name = placed.net_name(n);
+            if (wanted.contains(name)) pins[name].push_back(pos[i]);
+        }
+    }
+    // Prim's minimum spanning tree per net (Euclidean, exact in 128-bit-safe
+    // Wide arithmetic): the shortest set of airwires that connects all pins.
+    for (auto& [name, pts] : pins) {
+        const std::size_t k = pts.size();
+        if (k < 2) continue;
+        std::vector<bool> in_tree(k, false);
+        std::vector<Wide> best(k, std::numeric_limits<Wide>::max());
+        std::vector<std::size_t> from(k, 0);
+        best[0] = 0;
+        for (std::size_t step = 0; step < k; ++step) {
+            std::size_t u = k;
+            for (std::size_t i = 0; i < k; ++i)
+                if (!in_tree[i] && (u == k || best[i] < best[u])) u = i;
+            in_tree[u] = true;
+            if (step > 0) out.push_back({pts[from[u]], pts[u]});
+            for (std::size_t v = 0; v < k; ++v)
+                if (!in_tree[v] && dist2(pts[u], pts[v]) < best[v]) {
+                    best[v] = dist2(pts[u], pts[v]);
+                    from[v] = u;
+                }
+        }
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +365,7 @@ bool GuiState::load_schematic(const std::string& path) {
 void GuiState::remap() {
     mapped_design = footprint::ComponentMapper{}.map(circuit, overrides);
     pipeline_executed = false;  // the results no longer describe this design
+    deadlock_pending = false;
     refresh_suggested_size();
 }
 
@@ -359,7 +445,38 @@ PipelineSettings GuiState::settings() const {
     return {layer_count, rule_preset, enable_mounting_holes, auto_board_size, custom_width_mm, custom_height_mm};
 }
 
-PipelineInputs GuiState::snapshot() const { return {asc_path, circuit, overrides, settings()}; }
+PipelineInputs GuiState::snapshot(OneLayerStrategy strategy) const {
+    return {asc_path, circuit, overrides, settings(), strategy};
+}
+
+PipelineInputs GuiState::resolution_inputs(DeadlockResolution choice) {
+    deadlock_pending = false;
+    switch (choice) {
+        case DeadlockResolution::AddWireJumpers:
+            log("Deadlock resolution: add wire jumpers");
+            return snapshot(OneLayerStrategy::WireJumpers);
+        case DeadlockResolution::ConvertToTwoLayers:
+            log("Deadlock resolution: convert to 2 copper layers");
+            layer_count = 2;  // the settings panel shows the switch
+            return snapshot();
+        case DeadlockResolution::ExportIncomplete:
+            log("Deadlock resolution: export incomplete (airwires left open)");
+            return snapshot(OneLayerStrategy::ExportIncomplete);
+    }
+    return snapshot();
+}
+
+bool GuiState::resolve_deadlock(DeadlockResolution choice) {
+    if (!deadlock_pending || !pipeline_gate().allowed) return false;
+    apply(execute_pipeline(resolution_inputs(choice)));
+    return pipeline_executed;
+}
+
+void GuiState::dismiss_deadlock() {
+    if (!deadlock_pending) return;
+    deadlock_pending = false;
+    log("Deadlock dialog dismissed: nothing exported");
+}
 
 void GuiState::apply(PipelineRun run) {
     for (std::string& l : run.log) {
@@ -370,6 +487,13 @@ void GuiState::apply(PipelineRun run) {
                            log_messages.begin() + static_cast<std::ptrdiff_t>(log_messages.size() - kMaxLogLines));
     last_error_message = run.error;
     pipeline_executed = run.success;
+    deadlock_pending = run.deadlock;
+    incomplete_export = run.incomplete_export;
+    board_paths = std::move(run.board_paths);
+    board_jumpers = std::move(run.board_jumpers);
+    board_layer_count = run.board_layer_count;
+    board_rules = run.board_rules;
+    unrouted_nets = std::move(run.unrouted_nets);
     routing_complete = run.routing_complete;
     // A run that failed before mapping carries an empty design: keep the
     // table the user is looking at.
@@ -379,6 +503,7 @@ void GuiState::apply(PipelineRun run) {
     jumper_result = std::move(run.jumper_result);
     pour_result = std::move(run.pour_result);
     outputs = std::move(run.outputs);
+    ++result_generation;  // the canvas re-caches geometry and re-fits
 }
 
 bool GuiState::run_pipeline() {

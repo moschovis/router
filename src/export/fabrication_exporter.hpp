@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file fabrication_exporter.hpp
-// @brief Fabrication package of a single-sided THT board (Phase 4C.2):
-//        bottom copper, board outline, top silkscreen (Gerber RS-274X) and
-//        the NC drill program (Excellon).
+// @brief Fabrication package of a THT board (Phase 4C.2, 2-layer in 5C):
+//        copper (B.Cu, and F.Cu on 2-layer boards), board outline, top
+//        silkscreen (Gerber RS-274X) and the NC drill program (Excellon).
 //
 // What the fab / etcher needs
 //   * B_Cu.gbr — everything that must remain copper after etching, as one
@@ -15,7 +15,21 @@
 //   * F_Silkscreen.gbr — legend on the component side: body outlines,
 //     polarity dots, "REF: VALUE" labels, wire jumper bridges with their
 //     refs, and the M3 mounting-hole washer circles.
-//   * drill.drl — every hole: component leads, jumper holes, M3 holes.
+//   * F_Cu.gbr — 2-layer boards only: every plated pad (THT pads have
+//     copper on both sides), every F.Cu track and every via ring.
+//   * drill.drl — every hole: component leads, jumper holes, vias, M3 holes.
+//     Tools are keyed by diameter, so a via drill equal to the lead drill
+//     (LabDIY: both 0.80 mm) shares T01; FabHouse vias (0.40 mm) get their
+//     own tool (T03C0.400).
+//
+// Copper layer of a track (`copper_layer_count`, same convention as
+// BoardBridge and KiCadPcbWriter)
+//   1 layer : every track is B.Cu, whatever its LayerId (the physical board
+//             of a single-sided route has one layer, LayerId 0 = B.Cu).
+//   2 layers: LayerId 0 = F.Cu (top), LayerId 1 = B.Cu (bottom). Vias are
+//             flashed on both copper layers at rules.via_diameter and
+//             drilled at rules.via_drill. The ground pour, thermal spokes
+//             and jumper lands are B.Cu features.
 //
 // Geometry decisions (all in integer nm, board frame, y up)
 //   * Round pads are flashed at the diameter the router cleared
@@ -36,7 +50,7 @@
 //     without gaps or overlap). Complexity O(N) for N raster nodes.
 //
 // Callers / dependencies
-//   Tests; later the CLI / GUI. Depends on placer/placer_types.hpp,
+//   Tests, gui/gui_state (1- and 2-layer runs). Depends on placer/placer_types.hpp,
 //   router/board_bridge.hpp, router/wire_jumper.hpp, plane/ground_pour.hpp,
 //   export/gerber_writer.hpp, export/drill_writer.hpp.
 #pragma once
@@ -69,20 +83,30 @@ public:
     /// @param pour   Ground pour (regions + thermal spokes); an empty result
     ///               (no ground net) plots no pour.
     /// @param jumpers Wire jumpers (pads on copper, holes, silkscreen bridges).
+    /// @param copper_layer_count 1 (B.Cu only) or 2 (also writes F_Cu.gbr,
+    ///        flashes and drills the vias of `paths`).
     /// @return true if every file was written completely; false on any I/O
-    ///         or filesystem error (never throws). O(N + pads + segments).
+    ///         or filesystem error or a layer count other than 1 / 2 (never
+    ///         throws). O(N + pads + segments + vias).
     static bool export_package(const std::string& output_dir, const placer::PlacedBoard& placed,
                                const std::vector<router::RoutePath>& paths, const plane::GroundPourResult& pour,
                                const footprint::DesignRules& rules,
-                               const std::vector<router::WireJumper>& jumpers = {});
+                               const std::vector<router::WireJumper>& jumpers = {}, int copper_layer_count = 1);
 
     // -- The individual layers (exposed for tests) ---------------------------------
-    /// @return The B_Cu.gbr contents.
+    /// @return The B_Cu.gbr contents: pour, pads, jumper lands, B.Cu tracks
+    ///         (see the layer convention above), via rings (2 layers), spokes.
     [[nodiscard]] static std::string bottom_copper(const placer::PlacedBoard& placed,
                                                    const std::vector<router::RoutePath>& paths,
                                                    const plane::GroundPourResult& pour,
                                                    const footprint::DesignRules& rules,
-                                                   const std::vector<router::WireJumper>& jumpers);
+                                                   const std::vector<router::WireJumper>& jumpers,
+                                                   int copper_layer_count = 1);
+    /// @return The F_Cu.gbr contents of a 2-layer board: plated pads, F.Cu
+    ///         tracks (LayerId 0) and via rings. O(pads + segments + vias).
+    [[nodiscard]] static std::string top_copper(const placer::PlacedBoard& placed,
+                                                const std::vector<router::RoutePath>& paths,
+                                                const footprint::DesignRules& rules);
     /// @return The Edge_Cuts.gbr contents.
     [[nodiscard]] static std::string edge_cuts(const placer::PlacedBoard& placed);
     /// @return The F_Silkscreen.gbr contents.
@@ -91,6 +115,12 @@ public:
     /// @return All holes of the board (call str() for drill.drl).
     [[nodiscard]] static DrillWriter drill(const placer::PlacedBoard& placed,
                                            const std::vector<router::WireJumper>& jumpers);
+    /// @return All holes including the plated via holes of `paths`
+    ///         (diameter rules.via_drill). O(holes log holes).
+    [[nodiscard]] static DrillWriter drill(const placer::PlacedBoard& placed,
+                                           const std::vector<router::WireJumper>& jumpers,
+                                           const std::vector<router::RoutePath>& paths,
+                                           const footprint::DesignRules& rules);
 
     /// @brief Exact rectangle decomposition of the pour raster (see header).
     /// @return Disjoint rectangles whose union is the filled squares. O(N).

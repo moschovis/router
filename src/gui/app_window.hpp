@@ -28,6 +28,15 @@
 //   from std::async joins on destruction) — routing cannot be cancelled
 //   midway, and no thread is ever left detached.
 //
+// 1-layer deadlock dialog (Phase 5C)
+//   When an applied run reports GuiState::deadlock_pending, the next frame
+//   opens the modal "1-Layer Routing Deadlock" (OpenPopup once; the modal
+//   then blocks input to everything behind it). Its three buttons start a
+//   worker run on GuiState::resolution_inputs(choice): wire jumpers, two
+//   copper layers, or an incomplete export; Cancel dismisses it with
+//   nothing exported. The Board View shows the deadlocked attempt with its
+//   airwires while the dialog is up.
+//
 // Review lock
 //   The RUN button is wrapped in BeginDisabled(!state.pipeline_gate().allowed),
 //   and the gate is closed while MappedDesign::has_unconfirmed_components():
@@ -43,14 +52,16 @@
 //
 // Coordinates
 //   Screen space: ImGui pixels, origin top-left, y down; the layout is
-//   proportional to the viewport. No board geometry is drawn here, so no
-//   nm ↔ pixel conversion exists in this phase (board view: later phase).
+//   proportional to the viewport. Board geometry is drawn by BoardCanvas,
+//   whose nm (y up) → px (y down) projection is ViewTransform
+//   (canvas_view.hpp).
 //
 // Callers / dependencies
 //   src/gui/main_gui.cpp (junior_pcb_gui). Depends on gui/gui_state, Dear
 //   ImGui 1.91 (+ imgui_stdlib), its GLFW and OpenGL3 backends, GLFW 3.4.
 #pragma once
 
+#include "gui/board_canvas.hpp"
 #include "gui/gui_state.hpp"
 
 #include <future>
@@ -97,7 +108,9 @@ private:
     void draw_review_table();
     void draw_pipeline_section();
     void draw_log_console();
-    void start_pipeline();
+    void draw_deadlock_dialog();
+    void start_pipeline();                       ///< normal run (gate checked)
+    void start_pipeline(PipelineInputs inputs);  ///< run on given inputs (deadlock answers)
     void poll_pipeline();
 
     // Acquired resources (released in reverse order by shutdown()).
@@ -112,6 +125,8 @@ private:
     std::future<PipelineRun> job_;                 ///< valid() while a worker runs
     bool                     autoscroll_log_ = true;
     std::size_t              last_log_size_ = 0;   ///< scroll to bottom when the log grows
+    BoardCanvas              canvas_;              ///< "Board View" tab
+    std::uint64_t            shown_generation_ = 0;  ///< last result the tab bar reacted to
 };
 
 }  // namespace pcb::gui
