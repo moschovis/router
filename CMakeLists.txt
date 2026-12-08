@@ -11,8 +11,13 @@ option(PCB_BUILD_TESTS          "Build the unit / integration tests"            
 option(BUILD_BENCHMARKS         "Build benchmark_test (runs autorouter on boards/sample.dsn)" ON)
 option(PCB_SANITIZE             "Build with AddressSanitizer + UBSan (GCC/Clang, not MinGW)" OFF)
 option(PCB_WARNINGS_AS_ERRORS   "Treat compiler warnings as errors"              OFF)
+# Desktop GUI (Phase 5B). Fetches GLFW 3.4 and Dear ImGui 1.91.5 at configure
+# time (pinned by SHA-256). Headless CI: -DPCB_BUILD_GUI=OFF — the GUI logic
+# (gui_core) and its test are built either way.
+option(PCB_BUILD_GUI            "Build the Dear ImGui desktop GUI (junior_pcb_gui)" ON)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
+include(GNUInstallDirs)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Δεν χρησιμοποιούμε C++20 modules: χωρίς dependency scanning (CMake ≥ 3.28 το
 # ενεργοποιεί για C++20 και προσθέτει ένα βήμα ανά αρχείο).
@@ -110,13 +115,67 @@ add_library(pipeline_core
 )
 target_link_libraries(pipeline_core PUBLIC router_core PRIVATE pcb_warnings)
 
+# GUI state model + pipeline controller (Phase 5B). No ImGui / OpenGL: links
+# and tests on headless machines.
+add_library(gui_core
+  src/gui/gui_state.cpp
+)
+target_link_libraries(gui_core PUBLIC router_core PRIVATE pcb_warnings)
+
+# ---------------------------------------------------------------------------
+# Desktop GUI: GLFW + OpenGL 3 + Dear ImGui (optional)
+# ---------------------------------------------------------------------------
+if(PCB_BUILD_GUI)
+  include(FetchContent)
+  find_package(OpenGL REQUIRED)
+
+  set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(glfw
+    URL      https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.zip
+    URL_HASH SHA256=b5ec004b2712fd08e8861dc271428f048775200a2df719ccf575143ba749a3e9
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  # Dear ImGui ships no CMakeLists: MakeAvailable only downloads it.
+  FetchContent_Declare(imgui
+    URL      https://github.com/ocornut/imgui/archive/refs/tags/v1.91.5.tar.gz
+    URL_HASH SHA256=2aa2d169c569368439e5d5667e0796d09ca5cc6432965ce082e516937d7db254
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(glfw imgui)
+  # Third-party code: built with its own defaults, warnings off, headers
+  # included as SYSTEM so they never trip our -Wconversion.
+  if(TARGET glfw)
+    target_compile_options(glfw PRIVATE $<${_gcc_like}:-w> $<${_msvc}:/w>)
+  endif()
+
+  add_library(imgui_glfw_gl3 STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/imgui_demo.cpp
+    ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
+  target_include_directories(imgui_glfw_gl3 SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+  target_compile_features(imgui_glfw_gl3 PUBLIC cxx_std_20)
+  target_compile_options(imgui_glfw_gl3 PRIVATE $<${_gcc_like}:-w> $<${_msvc}:/w>)
+  target_link_libraries(imgui_glfw_gl3 PUBLIC glfw OpenGL::GL)
+
+  add_executable(junior_pcb_gui
+    src/gui/main_gui.cpp
+    src/gui/app_window.cpp)
+  target_link_libraries(junior_pcb_gui PRIVATE gui_core imgui_glfw_gl3 pcb_warnings)
+  install(TARGETS junior_pcb_gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 add_executable(autorouter src/main.cpp)
 target_link_libraries(autorouter PRIVATE pipeline_core pcb_warnings)
 
-include(GNUInstallDirs)
 install(TARGETS autorouter RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # ---------------------------------------------------------------------------
@@ -148,6 +207,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(ground_pour_test    tests/ground_pour_test.cpp        router_core  LABELS integration)
   pcb_add_test(fabrication_export_test tests/fabrication_export_test.cpp router_core LABELS integration)
   pcb_add_test(kicad_export_test   tests/kicad_export_test.cpp       router_core  LABELS integration)
+  pcb_add_test(gui_logic_test      tests/gui_logic_test.cpp          gui_core     LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

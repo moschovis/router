@@ -16,7 +16,7 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 4C.1  | Ground pour, thermal reliefs, island pruning | `src/plane/ground_pour.*` | done |
 | 4C.2  | Fabrication export: RS-274X Gerber, Excellon drill | `src/export/{gerber,drill}_writer.*`, `fabrication_exporter.*` | done |
 | 5A    | Native KiCad `.kicad_pcb` writer (KiCad 7/8) | `src/export/kicad_pcb_writer.*` | done |
-| 5B    | Dear ImGui GUI                          | planned            |        |
+| 5B    | Dear ImGui GUI: state model, review table, pipeline runner | `src/gui/` | done |
 | 5C    | CLI / GUI export integration (Gerber, drill, KiCad) | planned |        |
 
 ## Quality standard (required for every commit, and for Phases 3, 4 and 5)
@@ -84,12 +84,18 @@ Before committing:
 
 ```bash
 export PATH="/c/msys64/ucrt64/bin:$PATH"   # Windows / Git Bash: MSYS2 UCRT64 toolchain first
+cmake -S . -B build -G Ninja               # first time: also fetches GLFW + Dear ImGui (pinned)
 cmake --build build                        # must print no warnings
 ctest --test-dir build --output-on-failure # every test must pass
 ```
 
 New behaviour requires new tests under `tests/`, registered in
 `CMakeLists.txt`.
+
+The desktop GUI (`junior_pcb_gui`) is built by default and downloads GLFW 3.4
+and Dear ImGui 1.91.5 at configure time (pinned by SHA-256). On headless or
+offline machines configure with `-DPCB_BUILD_GUI=OFF`: the GUI logic
+(`gui_core`) and `gui_logic_test` are still built and tested.
 
 ### 4. Documentation-only changes
 

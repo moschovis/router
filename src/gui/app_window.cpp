@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file app_window.cpp
+// @brief Dear ImGui panels of the desktop GUI and the GLFW / OpenGL frame
+//        loop (see app_window.hpp for the loop model, threading and
+//        resource ownership). Screen units: ImGui pixels, y down.
+#include "gui/app_window.hpp"
+
+#include "footprint/footprint_db.hpp"
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+#include <misc/cpp/imgui_stdlib.h>
+
+#include <GLFW/glfw3.h>  // after ImGui; includes the system <GL/gl.h> for glClear / glViewport
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace pcb::gui {
+
+namespace {
+
+const ImVec4 kGreen{0.30f, 0.80f, 0.35f, 1.0f};
+const ImVec4 kOrange{1.00f, 0.60f, 0.10f, 1.0f};
+const ImVec4 kRed{1.00f, 0.35f, 0.30f, 1.0f};
+const ImVec4 kDim{0.65f, 0.65f, 0.65f, 1.0f};
+
+void glfw_error(int code, const char* text) { std::fprintf(stderr, "GLFW error %d: %s\n", code, text); }
+
+/// Section heading: bold-looking separator text.
+void heading(const char* text) {
+    ImGui::Spacing();
+    ImGui::SeparatorText(text);
+}
+
+/// One deferred review-table action (applied after EndTable, see header).
+struct TableAction {
+    enum class Kind { Assign, Confirm, Clear } kind = Kind::Assign;
+    std::string ref;
+    std::string footprint_id;
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Lifetime
+// ---------------------------------------------------------------------------
+
+AppWindow::AppWindow(Options options) {
+    try {
+        glfwSetErrorCallback(glfw_error);
+        if (glfwInit() == GLFW_FALSE) throw std::runtime_error("glfwInit failed");
+        glfw_initialized_ = true;
+
+        // OpenGL 3.0 + GLSL 130: the lowest profile the ImGui OpenGL3
+        // backend supports, available on every desktop driver since ~2008.
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
+        window_ = glfwCreateWindow(options.width, options.height, options.title.c_str(), nullptr, nullptr);
+        if (window_ == nullptr) throw std::runtime_error("cannot create a window with an OpenGL 3.0 context");
+        glfwMakeContextCurrent(window_);
+        glfwSwapInterval(1);  // vsync: paces the loop, no busy spinning
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        imgui_context_ = true;
+        ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.IniFilename = nullptr;  // no imgui.ini next to the executable: the layout is fixed
+        ImGui::StyleColorsDark();
+
+        if (!ImGui_ImplGlfw_InitForOpenGL(window_, true)) throw std::runtime_error("ImGui GLFW backend init failed");
+        glfw_backend_ = true;
+        if (!ImGui_ImplOpenGL3_Init("#version 130")) throw std::runtime_error("ImGui OpenGL3 backend init failed");
+        opengl_backend_ = true;
+    } catch (...) {
+        shutdown();  // release whatever was acquired, then report
+        throw;
+    }
+
+    path_input_ = options.initial_asc;
+    if (!path_input_.empty()) state_.load_schematic(path_input_);
+    else state_.log("Ready. Enter the path of an LTspice .asc schematic and press Load.");
+}
+
+AppWindow::~AppWindow() {
+    if (job_.valid()) job_.wait();  // never abandon the worker (it owns no GuiState, but must finish)
+    shutdown();
+}
+
+void AppWindow::shutdown() noexcept {
+    if (opengl_backend_) ImGui_ImplOpenGL3_Shutdown();
+    if (glfw_backend_) ImGui_ImplGlfw_Shutdown();
+    if (imgui_context_) ImGui::DestroyContext();
+    if (window_ != nullptr) glfwDestroyWindow(window_);
+    if (glfw_initialized_) glfwTerminate();
+    opengl_backend_ = glfw_backend_ = imgui_context_ = glfw_initialized_ = false;
+    window_ = nullptr;
+}
+
+int AppWindow::run() {
+    while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
+        glfwPollEvents();
+        if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != 0) {
+            // Minimised: nothing to draw; keep polling the worker cheaply.
+            poll_pipeline();
+            glfwWaitEventsTimeout(0.1);
+            continue;
+        }
+        poll_pipeline();
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        draw_frame();
+        ImGui::Render();
+
+        int w = 0, h = 0;
+        glfwGetFramebufferSize(window_, &w, &h);
+        glViewport(0, 0, w, h);
+        glClearColor(0.10f, 0.11f, 0.12f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(window_);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline worker
+// ---------------------------------------------------------------------------
+
+void AppWindow::start_pipeline() {
+    if (job_.valid() || !state_.pipeline_gate().allowed) return;
+    state_.log("Pipeline queued on a worker thread...");
+    // The lambda owns its copy of the inputs: the worker never sees GuiState.
+    job_ = std::async(std::launch::async, [in = state_.snapshot()] { return execute_pipeline(in); });
+}
+
+void AppWindow::poll_pipeline() {
+    if (!job_.valid() || job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+        state_.apply(job_.get());  // get() invalidates job_: the UI unlocks next frame
+    } catch (const std::exception& e) {  // execute_pipeline never throws, but std::async may (bad_alloc)
+        state_.last_error_message = e.what();
+        state_.log(std::string{"ERROR: "} + e.what());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panels
+// ---------------------------------------------------------------------------
+
+void AppWindow::draw_frame() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("Junior Circuits", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    // Left column: input, settings, run. Right column: review table over the log.
+    const float left_w = std::floor(std::max(380.0f, vp->WorkSize.x * 0.32f));
+    ImGui::BeginChild("left", ImVec2(left_w, 0), ImGuiChildFlags_Borders);
+    const bool running = job_.valid();
+    ImGui::BeginDisabled(running);  // inputs are frozen while the worker uses their snapshot
+    draw_schematic_section();
+    draw_board_section();
+    ImGui::EndDisabled();
+    draw_pipeline_section();
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    ImGui::BeginChild("right", ImVec2(0, 0));
+    const float table_h = std::floor(ImGui::GetContentRegionAvail().y * 0.58f);
+    ImGui::BeginChild("review", ImVec2(0, table_h), ImGuiChildFlags_Borders);
+    ImGui::BeginDisabled(running);
+    draw_review_table();
+    ImGui::EndDisabled();
+    ImGui::EndChild();
+    ImGui::BeginChild("console", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    draw_log_console();
+    ImGui::EndChild();
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
+void AppWindow::draw_schematic_section() {
+    heading("Schematic Input");
+    ImGui::SetNextItemWidth(-90.0f);
+    const bool enter = ImGui::InputTextWithHint("##asc", "C:/path/to/circuit.asc", &path_input_,
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if ((ImGui::Button("Load / Reload") || enter) && !path_input_.empty()) state_.load_schematic(path_input_);
+
+    if (state_.schematic_loaded) {
+        const spice::CircuitGraph& g = state_.circuit;
+        ImGui::Text("Components: %zu   Nets: %zu   External ports: %zu", g.components.size(), g.nets.size(),
+                    g.external_ports.size());
+        if (!g.warnings.empty()) ImGui::TextColored(kOrange, "Parser warnings: %zu (see log)", g.warnings.size());
+    } else {
+        ImGui::TextColored(kDim, "No schematic loaded.");
+    }
+}
+
+void AppWindow::draw_board_section() {
+    GuiState& s = state_;
+    bool changed = false;
+
+    heading("Board & Layers");
+    changed |= ImGui::RadioButton("1-Layer (Bottom Cu only)", &s.layer_count, 1);
+    changed |= ImGui::RadioButton("2-Layer (Top/Bottom Cu)", &s.layer_count, 2);
+    if (s.layer_count == 1) ImGui::TextColored(kDim, "  Crossings become top-side wire jumpers.");
+
+    ImGui::Spacing();
+    int preset = s.rule_preset == footprint::RulePreset::LabDIY ? 0 : 1;
+    changed |= ImGui::RadioButton("Lab DIY (0.80mm track, 0.40mm clearance)", &preset, 0);
+    changed |= ImGui::RadioButton("Fab House (0.25mm track, 0.20mm clearance)", &preset, 1);
+    s.rule_preset = preset == 0 ? footprint::RulePreset::LabDIY : footprint::RulePreset::FabHouse;
+
+    ImGui::Spacing();
+    changed |= ImGui::Checkbox("Add 4x M3 Corner Mounting Holes (3.2mm drill)", &s.enable_mounting_holes);
+
+    ImGui::Spacing();
+    int sizing = s.auto_board_size ? 0 : 1;
+    changed |= ImGui::RadioButton("Auto-Calculate", &sizing, 0);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton("Custom", &sizing, 1);
+    s.auto_board_size = sizing == 0;
+    if (s.auto_board_size) {
+        if (s.suggested_width_mm > 0.0f)
+            ImGui::Text("Suggested: %.2f x %.2f mm", static_cast<double>(s.suggested_width_mm),
+                        static_cast<double>(s.suggested_height_mm));
+        else
+            ImGui::TextColored(kDim, "Suggested: (load a schematic with all footprints resolved)");
+    } else {
+        // Edited in mm; snapped to the 2.54 mm grid (and ≥ 30.48 mm) when the
+        // edit ends, so the displayed value is exactly what the placer uses.
+        ImGui::SetNextItemWidth(160.0f);
+        ImGui::InputFloat("Width (mm)", &s.custom_width_mm, 2.54f, 25.4f, "%.2f");
+        bool snap = ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SetNextItemWidth(160.0f);
+        ImGui::InputFloat("Height (mm)", &s.custom_height_mm, 2.54f, 25.4f, "%.2f");
+        snap |= ImGui::IsItemDeactivatedAfterEdit();
+        if (snap) s.snap_custom_size();
+        ImGui::TextColored(kDim, "Snapped up to 2.54 mm steps, minimum 30.48 mm.");
+    }
+    if (changed) s.refresh_suggested_size();
+}
+
+void AppWindow::draw_review_table() {
+    GuiState& s = state_;
+    heading("Component Review");
+    if (!s.schematic_loaded) {
+        ImGui::TextColored(kDim, "Load a schematic to review its footprints.");
+        return;
+    }
+    if (const std::size_t n = s.unconfirmed_count(); n > 0) {
+        ImGui::TextColored(kOrange, "!! %zu component(s) need review: assign or confirm a footprint before "
+                                    "generating the PCB.", n);
+    } else {
+        ImGui::TextColored(kGreen, "All components confirmed.");
+    }
+
+    std::optional<TableAction> action;
+    const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                                  ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("ComponentReview", 5, flags)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Ref", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+        ImGui::TableSetupColumn("Symbol", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn("Assigned Footprint", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableHeadersRow();
+
+        const auto& comps = s.mapped_design.components;
+        for (std::size_t i = 0; i < comps.size(); ++i) {
+            const footprint::MappedComponent& c = comps[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(c.ref.c_str());
+            ImGui::TableNextColumn();
+            if (c.is_generated_io_header) ImGui::TextColored(kDim, "(I/O header)");
+            else ImGui::TextUnformatted(c.symbol.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(c.value.c_str());
+
+            ImGui::TableNextColumn();
+            const char* preview = c.footprint_id.empty() ? "(none)" : c.footprint_id.c_str();
+            if (c.is_generated_io_header) {
+                ImGui::TextUnformatted(preview);  // synthesized from the netlist: not overridable
+            } else {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::BeginCombo("##fp", preview, ImGuiComboFlags_HeightLarge)) {
+                    for (const std::string& id : s.available_footprints) {
+                        const bool selected = id == c.footprint_id;
+                        if (ImGui::Selectable(id.c_str(), selected))
+                            action = TableAction{TableAction::Kind::Assign, c.ref, id};
+                        if (selected) ImGui::SetItemDefaultFocus();
+                        if (ImGui::IsItemHovered())
+                            if (const footprint::FootprintDef* f = footprint::find_footprint(id))
+                                ImGui::SetTooltip("%s  (%zu pads)", f->kicad_name.c_str(), f->pads.size());
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            ImGui::TableNextColumn();
+            if (c.confidence == spice::FootprintConfidence::AutoMatched) {
+                ImGui::TextColored(kGreen, c.is_confirmed_by_override ? "OK (confirmed)" : "OK");
+            } else {
+                ImGui::TextColored(kOrange, "Needs Review");
+                if (c.is_resolved() && !c.is_generated_io_header) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Confirm")) action = TableAction{TableAction::Kind::Confirm, c.ref, {}};
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Accept the suggested %s", c.footprint_id.c_str());
+                }
+            }
+            if (s.overrides.contains(c.ref)) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset")) action = TableAction{TableAction::Kind::Clear, c.ref, {}};
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    // Applied after the loop: each action re-maps and replaces `comps`.
+    if (action) {
+        switch (action->kind) {
+            case TableAction::Kind::Assign: s.assign_footprint(action->ref, action->footprint_id); break;
+            case TableAction::Kind::Confirm: s.confirm_component(action->ref); break;
+            case TableAction::Kind::Clear: s.clear_override(action->ref); break;
+        }
+    }
+}
+
+void AppWindow::draw_pipeline_section() {
+    GuiState& s = state_;
+    heading("Pipeline");
+    const PipelineGate gate = s.pipeline_gate();
+    const bool running = job_.valid();
+
+    ImGui::BeginDisabled(!gate.allowed || running);
+    if (ImGui::Button("[ RUN FULL PIPELINE ]", ImVec2(-FLT_MIN, 42.0f))) start_pipeline();
+    ImGui::EndDisabled();
+
+    if (running) {
+        static constexpr const char* kSpin = "|/-\\";
+        const auto frame = static_cast<std::size_t>(ImGui::GetTime() * 8.0) % 4;
+        ImGui::Text("%c Running: map, place, route, pour, export...", kSpin[frame]);
+    } else if (!gate.allowed) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(gate.reason == PipelineBlock::NoSchematic ? kDim : kOrange, "%s", gate.message.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!s.last_error_message.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kRed, "%s", s.last_error_message.c_str());
+        ImGui::PopTextWrapPos();
+    }
+
+    if (!s.pipeline_executed) return;
+    heading("Results");
+    const placer::PlacedBoard& pb = s.placed_board;
+    ImGui::Text("Board: %.2f x %.2f mm, %zu parts", static_cast<double>(pb.width_nm) / 1e6,
+                static_cast<double>(pb.height_nm) / 1e6, pb.components.size());
+    if (!s.routing_result.routed_paths.empty()) {  // 2-layer run
+        const router::RoutingResult& r = s.routing_result;
+        ImGui::Text("Wire length: %.1f mm, vias: %zu", static_cast<double>(r.total_wirelength_nm) / 1e6, r.via_count);
+    }
+    if (s.jumper_result.physical) {
+        const router::JumperRoutingResult& j = s.jumper_result;
+        ImGui::Text("Wire length: %.1f mm, jumpers: %zu", static_cast<double>(j.total_wirelength_nm) / 1e6,
+                    j.jumpers.size());
+    }
+    if (s.pour_result.has_ground_net)
+        ImGui::Text("Ground pour: %.1f mm^2, %d thermal reliefs",
+                    static_cast<double>(s.pour_result.total_pour_area_nm2) / 1e12, s.pour_result.thermal_pad_count);
+    ImGui::TextColored(s.routing_complete ? kGreen : kOrange, s.routing_complete ? "Routing complete" : "Routing incomplete (see log)");
+    ImGui::PushTextWrapPos(0.0f);
+    if (s.outputs.kicad_written) ImGui::TextColored(kDim, "%s", s.outputs.kicad_pcb.string().c_str());
+    if (s.outputs.fabrication_written) ImGui::TextColored(kDim, "%s", s.outputs.fabrication_dir.string().c_str());
+    ImGui::PopTextWrapPos();
+}
+
+void AppWindow::draw_log_console() {
+    heading("Status Log");
+    if (ImGui::SmallButton("Clear")) {
+        state_.log_messages.clear();
+        last_log_size_ = 0;
+    }
+    ImGui::SameLine();
+    const bool copy = ImGui::SmallButton("Copy");
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-scroll", &autoscroll_log_);
+
+    ImGui::BeginChild("log_lines", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+    if (copy) ImGui::LogToClipboard();
+    for (const std::string& line : state_.log_messages) {
+        const bool err = line.find("ERROR") != std::string::npos;
+        const bool warn = line.find("WARNING") != std::string::npos || line.find("blocked") != std::string::npos;
+        if (err || warn) ImGui::PushStyleColor(ImGuiCol_Text, err ? kRed : kOrange);
+        ImGui::TextUnformatted(line.c_str());
+        if (err || warn) ImGui::PopStyleColor();
+    }
+    if (copy) ImGui::LogFinish();
+    // Follow new lines only if the user has not scrolled up to read history.
+    if (state_.log_messages.size() != last_log_size_) {
+        if (autoscroll_log_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f) ImGui::SetScrollHereY(1.0f);
+        last_log_size_ = state_.log_messages.size();
+    }
+    ImGui::EndChild();
+}
+
+}  // namespace pcb::gui
