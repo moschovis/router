@@ -9,7 +9,7 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 2A    | Lab/Fab design rules, THT footprint DB  | `src/footprint/`   | done   |
 | 2B    | Component mapper and review lock        | `src/footprint/`   | done   |
 | 3A    | Placer types, board sizer, legal grid placement | `src/placer/` | done |
-| 3B    | Placement optimiser                     | planned            |        |
+| 3B    | Simulated annealing optimiser, AutoPlacer facade | `src/placer/` | done |
 | 4     | Jumpers and copper pour                 | planned            |        |
 | 5     | Dear ImGui GUI                          | planned            |        |
 

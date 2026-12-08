@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file placer_test.cpp
-// @brief Phase 3A tests: grid snapping and rotations, perimeter anchoring,
-//        corner M3 keepouts, overlap-freedom on a realistic design, HPWL,
-//        board sizing / manual override, and too-small-board errors.
+// @brief Phase 3 tests.
+//        3A: grid snapping and rotations, perimeter anchoring, corner M3
+//        keepouts, overlap-freedom on a realistic design, HPWL, board sizing /
+//        manual override, too-small-board errors.
+//        3B: simulated annealing HPWL reduction, post-annealing invariants,
+//        deterministic reproducibility, seed sensitivity, AutoPlacer facade.
 //
 // The realistic design is the dual op-amp amplifier used by
 // component_mapper_test (TL072 split into U1A/U1B, four resistors, two
@@ -13,9 +16,11 @@
 #include "footprint/component_mapper.hpp"
 #include "footprint/design_rules.hpp"
 #include "footprint/footprint_db.hpp"
+#include "placer/auto_placer.hpp"
 #include "placer/board_sizer.hpp"
 #include "placer/initial_placer.hpp"
 #include "placer/placer_types.hpp"
+#include "placer/sa_optimizer.hpp"
 #include "spice/asc_parser.hpp"
 
 #include <cstdint>
@@ -33,6 +38,7 @@ using pcb::footprint::DesignRules;
 using pcb::footprint::MappedComponent;
 using pcb::footprint::MappedDesign;
 using pcb::footprint::RulePreset;
+using pcb::placer::AutoPlacer;
 using pcb::placer::BoardEdge;
 using pcb::placer::BoardSize;
 using pcb::placer::BoardSizer;
@@ -44,6 +50,7 @@ using pcb::placer::PlacedComponent;
 using pcb::placer::PlacerConfig;
 using pcb::placer::PlacerError;
 using pcb::placer::Rotation90;
+using pcb::placer::SimulatedAnnealingPlacer;
 
 static int failures = 0;
 #define CHECK(cond)                                                                                \
@@ -458,6 +465,214 @@ void test_errors() {
     CHECK(throws_placer_error([&] { (void)placer.place(terminals, BoardSize{12 * P, 12 * P}); }, "anchor"));
 }
 
+// ===========================================================================
+// Phase 3B
+// ===========================================================================
+
+/// Every hard invariant of a final layout. If `initial` is given, connectors
+/// must also keep the edge, rotation and outline distance they had there.
+bool check_legal(const PlacedBoard& b, const DesignRules& rules, const PlacerConfig& cfg,
+                 const PlacedBoard* initial = nullptr) {
+    const int before = failures;
+    const std::int64_t e = cfg.edge_clearance_nm;
+    const std::int64_t gap = pcb::placer::min_component_gap_nm(rules);
+    CHECK(!b.has_overlaps());
+    CHECK(b.all_within(e));
+    if (cfg.enable_mounting_holes) CHECK(b.keepouts.size() >= 4);
+    for (std::size_t i = 0; i < b.components.size(); ++i) {
+        const PlacedComponent& c = b.components[i];
+        const auto bb = c.bounding_box();
+        CHECK(on_grid(c.origin.x) && on_grid(c.origin.y));
+        CHECK(c.rotation == Rotation90::Deg0 || c.rotation == Rotation90::Deg90);
+        const auto pos = c.absolute_pad_positions();
+        for (const auto& q : pos) CHECK(on_grid(q.x) && on_grid(q.y));
+        for (const auto& k : b.keepouts) CHECK(!pcb::placer::rect_enters_circle(bb, k));
+        for (std::size_t j = i + 1; j < b.components.size(); ++j)
+            CHECK(!pcb::placer::interiors_overlap(bb.inflated(gap), b.components[j].bounding_box()));
+        CHECK(c.component.is_perimeter_anchored == c.edge.has_value());
+        if (c.edge) {
+            const bool horizontal = *c.edge == BoardEdge::North || *c.edge == BoardEdge::South;
+            for (const auto& q : pos) CHECK(horizontal ? q.y == pos.front().y : q.x == pos.front().x);
+            std::int64_t d = 0;
+            switch (*c.edge) {
+                case BoardEdge::West:  d = bb.min.x; break;
+                case BoardEdge::East:  d = b.width_nm - bb.max.x; break;
+                case BoardEdge::South: d = bb.min.y; break;
+                case BoardEdge::North: d = b.height_nm - bb.max.y; break;
+            }
+            CHECK(d >= e && d < e + P);
+            if (initial != nullptr) {
+                const PlacedComponent& c0 = initial->components[i];
+                CHECK(c0.edge == c.edge && c0.rotation == c.rotation);
+                CHECK(horizontal ? c0.origin.y == c.origin.y : c0.origin.x == c.origin.x);
+            }
+        }
+    }
+    return failures == before;
+}
+
+bool same_layout(const PlacedBoard& a, const PlacedBoard& b) {
+    if (a.width_nm != b.width_nm || a.height_nm != b.height_nm || a.components.size() != b.components.size())
+        return false;
+    for (std::size_t i = 0; i < a.components.size(); ++i)
+        if (a.components[i].component.ref != b.components[i].component.ref ||
+            a.components[i].origin != b.components[i].origin || a.components[i].rotation != b.components[i].rotation)
+            return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 7. HPWL optimisation
+// ---------------------------------------------------------------------------
+void test_sa_hpwl_reduction() {
+    for (const RulePreset preset : {RulePreset::LabDIY, RulePreset::FabHouse}) {
+        const DesignRules rules = DesignRules::for_preset(preset);
+        const PlacerConfig cfg = PlacerConfig::for_rules(rules);
+        const MappedDesign d = amp_design();
+        const BoardSize size = BoardSizer{cfg}.compute(d, rules);
+        const PlacedBoard init = InitialPlacer{rules, cfg}.place(d, size);
+        const PlacedBoard opt = AutoPlacer::place(d, rules, cfg);
+
+        CHECK(opt.width_nm == init.width_nm && opt.height_nm == init.height_nm);
+        const std::int64_t h0 = init.calculate_hpwl_nm(), h1 = opt.calculate_hpwl_nm();
+        std::printf("  %s: HPWL %.2f mm -> %.2f mm (-%.1f %%)\n", preset == RulePreset::LabDIY ? "LabDIY" : "FabHouse",
+                    static_cast<double>(h0) / 1e6, static_cast<double>(h1) / 1e6,
+                    100.0 * static_cast<double>(h0 - h1) / static_cast<double>(h0));
+        CHECK(h1 * 100 <= h0 * 85);  // >= 15 % shorter
+
+        // Not a lucky seed: every one of several seeds clears the bar too.
+        for (const std::uint32_t seed : {1u, 2u, 3u, 4u, 5u}) {
+            PlacerConfig c2 = cfg;
+            c2.random_seed = seed;
+            const std::int64_t h = AutoPlacer::place(d, rules, c2).calculate_hpwl_nm();
+            if (h * 100 > h0 * 85) std::printf("  seed %u: only -%.1f %%\n", seed,
+                                               100.0 * static_cast<double>(h0 - h) / static_cast<double>(h0));
+            CHECK(h * 100 <= h0 * 85);
+        }
+
+        // Direct use of the optimiser: statistics are consistent.
+        SimulatedAnnealingPlacer sa{init, d, rules, cfg};
+        const PlacedBoard viaSa = sa.optimize();
+        const auto& st = sa.stats();
+        CHECK(same_layout(viaSa, opt));
+        CHECK(st.initial_hpwl_nm == h0);
+        CHECK(st.best_hpwl_nm == h1);
+        CHECK(st.initial_temperature > 0 && st.final_temperature < st.initial_temperature);
+        CHECK(st.temperature_levels > 50);
+        CHECK(st.accepted > 0 && st.uphill_accepted > 0 && st.infeasible > 0);
+        CHECK(st.proposed >= st.accepted + st.infeasible);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Strict invariants after annealing
+// ---------------------------------------------------------------------------
+void test_sa_invariants() {
+    for (const RulePreset preset : {RulePreset::LabDIY, RulePreset::FabHouse}) {
+        const DesignRules rules = DesignRules::for_preset(preset);
+        const PlacerConfig cfg = PlacerConfig::for_rules(rules);
+        const MappedDesign d = amp_design();
+        const PlacedBoard init = InitialPlacer{rules, cfg}.place(d, BoardSizer{cfg}.compute(d, rules));
+        const PlacedBoard opt = AutoPlacer::place(d, rules, cfg);
+        CHECK(check_legal(opt, rules, cfg, &init));
+        CHECK(opt.keepouts == init.keepouts);
+        const std::int64_t r = 3'000'000 + cfg.edge_clearance_nm;
+        CHECK(opt.keepouts.size() == 4 && opt.keepouts[3].center == (Point2D<std::int64_t>{opt.width_nm - r,
+                                                                                         opt.height_nm - r}));
+    }
+
+    // Connector-heavy board: slides along edges stay legal.
+    const DesignRules fab = DesignRules::for_preset(RulePreset::FabHouse);
+    MappedDesign mixed = synthetic("ScrewTerminal_1x02_P5.08mm", 4, true);
+    const MappedDesign dips = synthetic("DIP-8", 3);
+    for (MappedComponent m : dips.components) {
+        m.ref = "U" + m.ref;
+        mixed.components.push_back(m);
+    }
+    PlacerConfig cfg = PlacerConfig::for_rules(fab);
+    cfg.user_keepouts.push_back({{12 * P, 12 * P}, P});
+    const PlacedBoard b = AutoPlacer::place(mixed, fab, cfg);
+    CHECK(check_legal(b, fab, cfg));
+    CHECK(b.keepouts.size() == 5);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Determinism and seed sensitivity
+// ---------------------------------------------------------------------------
+void test_sa_determinism() {
+    const DesignRules rules = DesignRules::for_preset(RulePreset::FabHouse);
+    PlacerConfig cfg = PlacerConfig::for_rules(rules);
+    const MappedDesign d = amp_design();
+    const PlacedBoard a = AutoPlacer::place(d, rules, cfg);
+    const PlacedBoard b = AutoPlacer::place(d, rules, cfg);
+    CHECK(same_layout(a, b));
+    CHECK(a.calculate_hpwl_nm() == b.calculate_hpwl_nm());
+
+    int distinct = 0;
+    for (const std::uint32_t seed : {1u, 7u, 1234u}) {
+        cfg.random_seed = seed;
+        const PlacedBoard c = AutoPlacer::place(d, rules, cfg);
+        CHECK(check_legal(c, rules, cfg));
+        if (!same_layout(a, c)) ++distinct;
+        CHECK(same_layout(c, AutoPlacer::place(d, rules, cfg)));  // each seed reproducible
+    }
+    CHECK(distinct == 3);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Facade options and optimiser errors
+// ---------------------------------------------------------------------------
+void test_auto_placer_options() {
+    const DesignRules rules = DesignRules::for_preset(RulePreset::FabHouse);
+    const MappedDesign d = amp_design();
+
+    // Annealing off: exactly the initial layout.
+    PlacerConfig off = PlacerConfig::for_rules(rules);
+    off.enable_annealing = false;
+    const PlacedBoard init = InitialPlacer{rules, off}.place(d, BoardSizer{off}.compute(d, rules));
+    CHECK(same_layout(AutoPlacer::place(d, rules, off), init));
+
+    // Custom size respected (and snapped up), annealing keeps it legal.
+    PlacerConfig custom = PlacerConfig::for_rules(rules);
+    custom.custom_width_nm = 60'000'000;
+    custom.custom_height_nm = 45'000'000;
+    const PlacedBoard big = AutoPlacer::place(d, rules, custom);
+    CHECK(big.width_nm == 24 * P && big.height_nm == 18 * P);  // 60.96 x 45.72 mm
+    CHECK(check_legal(big, rules, custom));
+
+    // Custom size too small: thrown, never silently grown.
+    const MappedDesign many = synthetic("DIP-14", 20);
+    PlacerConfig tiny = PlacerConfig::for_rules(rules);
+    tiny.custom_width_nm = tiny.custom_height_nm = 12 * P;
+    CHECK(throws_placer_error([&] { (void)AutoPlacer::place(many, rules, tiny); }, "too small"));
+    // Automatic size for the same design works.
+    CHECK(check_legal(AutoPlacer::place(many, rules, PlacerConfig::for_rules(rules)), rules,
+                      PlacerConfig::for_rules(rules)));
+
+    // Optimiser preconditions.
+    PlacerConfig bad = PlacerConfig::for_rules(rules);
+    bad.cooling_rate = 1.0;
+    CHECK(throws_placer_error([&] { SimulatedAnnealingPlacer{init, d, rules, bad}; }, "cooling_rate"));
+    PlacedBoard overlapping = init;
+    overlapping.components[1].origin = overlapping.components[0].origin;
+    CHECK(throws_placer_error([&] { SimulatedAnnealingPlacer{overlapping, d, rules, off}; }, "legal"));
+    MappedDesign other = d;
+    other.components.pop_back();
+    CHECK(throws_placer_error([&] { SimulatedAnnealingPlacer{init, other, rules, off}; }, "parts"));
+
+    // Explicit schedule: fixed temperatures are honoured.
+    PlacerConfig fixed = PlacerConfig::for_rules(rules);
+    fixed.initial_temperature = 5'000'000;
+    fixed.min_temperature = 50'000;
+    fixed.cooling_rate = 0.9;
+    SimulatedAnnealingPlacer sa{init, d, rules, fixed};
+    const PlacedBoard r = sa.optimize();
+    CHECK(sa.stats().initial_temperature == 5'000'000);
+    CHECK(sa.stats().final_temperature < 50'000 && sa.stats().final_temperature >= 50'000 * 0.9);
+    CHECK(check_legal(r, rules, fixed, &init));
+    CHECK(r.calculate_hpwl_nm() <= init.calculate_hpwl_nm());
+}
+
 }  // namespace
 
 int main() {
@@ -467,6 +682,10 @@ int main() {
     test_overlaps();
     test_board_sizer();
     test_errors();
+    test_sa_hpwl_reduction();
+    test_sa_invariants();
+    test_sa_determinism();
+    test_auto_placer_options();
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

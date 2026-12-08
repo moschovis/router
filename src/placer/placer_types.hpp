@@ -8,8 +8,8 @@
 //   Phase 2B produced a list of physical parts (MappedDesign) with footprints
 //   and pad-to-net bindings, but no positions. The placer gives every part an
 //   origin and a rotation on a rectangular board. These types are the shared
-//   vocabulary of the board sizer, the initial (legal) placer and the future
-//   optimising placer (Phase 3B) and GUI (Phase 5).
+//   vocabulary of the board sizer, the initial (legal) placer, the simulated
+//   annealing optimiser (Phase 3B), the AutoPlacer facade and the GUI (Phase 5).
 //
 // Units & coordinate conventions (invariants)
 //   * Integer nanometers everywhere (pcb::Coord == std::int64_t).
@@ -28,8 +28,8 @@
 //     and 270° would only swap pin ends, which the netlist already fixes.
 //
 // Callers / dependencies
-//   placer/board_sizer, placer/initial_placer, tests/placer_test, future
-//   Phase 3B optimiser and Phase 5 GUI. Depends on footprint/component_mapper,
+//   placer/board_sizer, placer/initial_placer, placer/sa_optimizer,
+//   placer/auto_placer, tests/placer_test, future Phase 5 GUI. Depends on footprint/component_mapper,
 //   footprint/footprint_db, footprint/design_rules and model/types.
 #pragma once
 
@@ -176,13 +176,48 @@ struct PlacerConfig {
     /// (routed outline). Default = FabHouse; use for_rules() to match a preset.
     std::int64_t edge_clearance_nm = 500'000;
 
-    /// Seed for the stochastic Phase 3B optimiser. The Phase 3A InitialPlacer
-    /// is fully deterministic and does not consume randomness, so equal inputs
-    /// always give bit-identical placements regardless of the seed.
+    /// Seed of the std::mt19937 driving the simulated annealing optimiser:
+    /// equal inputs + equal seed => bit-identical placement. (The Phase 3A
+    /// InitialPlacer is deterministic and does not consume randomness.)
     std::uint32_t random_seed = 42;
 
     /// Extra round keepouts supplied by the user (board frame, nm).
     std::vector<Circle<std::int64_t>> user_keepouts;
+
+    // -- Board size override (used by AutoPlacer) -------------------------------
+
+    /// Custom board width/height (nm). Both > 0 => BoardSizer::set_custom_dimensions
+    /// (clamped to ≥ 30.48 mm, snapped up to 2.54 mm); 0 => automatic sizing.
+    std::int64_t custom_width_nm  = 0;
+    std::int64_t custom_height_nm = 0;
+
+    // -- Simulated annealing schedule (Phase 3B) ----------------------------------
+    // Temperatures are in the unit of the cost, i.e. nm of HPWL: at temperature
+    // T an uphill move of +T nm is accepted with probability e^-1 ≈ 37 %.
+
+    /// Starting temperature (nm). 0 => auto-calibrated: the standard deviation
+    /// of HPWL over a short random walk of legal moves from the initial layout.
+    double initial_temperature = 0.0;
+
+    /// Geometric cooling factor per temperature level, 0 < rate < 1.
+    double cooling_rate = 0.95;
+
+    /// Feasible moves evaluated per temperature level = this × component count.
+    /// Trade-off measured on the 12-part amplifier (FabHouse, 12 seeds):
+    /// 50 -> HPWL −19 % on average but only −11 % for unlucky seeds, ~55 ms;
+    /// 100 -> −22 % average, −18 % worst, ~105 ms; 200 -> −24 % / −22 %, ~220 ms.
+    /// 100 makes the result robust to the seed at interactive speed.
+    int steps_per_component = 100;
+
+    /// Stop once the temperature drops below this (nm). 0 => initial / 1000,
+    /// i.e. ≈ 135 levels at the default cooling rate.
+    double min_temperature = 0.0;
+
+    /// Largest translate move, in grid units (2.54 mm each).
+    int max_translate_grid_steps = 3;
+
+    /// Run the annealer in AutoPlacer (false => return the initial layout).
+    bool enable_annealing = true;
 
     /// @brief Configuration matching a manufacturing preset (edge clearance
     ///        taken from rules.edge_clearance: 1.00 mm LabDIY, 0.50 mm FabHouse).

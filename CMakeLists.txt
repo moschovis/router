@@ -82,10 +82,12 @@ add_library(router_core
   src/footprint/design_rules.cpp
   src/footprint/footprint_db.cpp
   src/footprint/component_mapper.cpp
-  # Auto-placer: board sizing and legal initial placement (Phase 3A).
+  # Auto-placer: sizing, legal initial placement (3A), annealing + facade (3B).
   src/placer/placer_types.cpp
   src/placer/board_sizer.cpp
   src/placer/initial_placer.cpp
+  src/placer/sa_optimizer.cpp
+  src/placer/auto_placer.cpp
 )
 target_link_libraries(router_core PUBLIC pcb_core PRIVATE pcb_warnings)
 
