@@ -81,6 +81,7 @@ add_library(router_core
   # THT footprint library + Lab/Fab manufacturing rules (Phase 2A).
   src/footprint/design_rules.cpp
   src/footprint/footprint_db.cpp
+  src/footprint/component_mapper.cpp
 )
 target_link_libraries(router_core PUBLIC pcb_core PRIVATE pcb_warnings)
 
@@ -122,6 +123,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(router_test         tests/router_test.cpp             router_core  LABELS unit)
   pcb_add_test(spice_parser_test   tests/spice_parser_test.cpp       router_core  LABELS unit)
   pcb_add_test(footprint_test      tests/footprint_test.cpp          router_core  LABELS unit)
+  pcb_add_test(component_mapper_test tests/component_mapper_test.cpp router_core LABELS unit)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

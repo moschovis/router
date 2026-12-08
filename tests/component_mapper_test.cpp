@@ -1,0 +1,387 @@
+// End-to-end tests: LTspice .asc (Phase 1 parser) -> THT footprint mapping
+// with review lock (Phase 2B).
+#include "footprint/component_mapper.hpp"
+#include "spice/asc_parser.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using pcb::footprint::ComponentMapper;
+using pcb::footprint::ComponentOverride;
+using pcb::footprint::MappedComponent;
+using pcb::footprint::MappedDesign;
+using pcb::footprint::OverrideMap;
+using pcb::spice::CircuitGraph;
+using pcb::spice::FootprintConfidence;
+using pcb::spice::parse_asc;
+
+static int failures = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++failures; } \
+    } while (0)
+
+namespace {
+
+const MappedComponent& comp(const MappedDesign& d, std::string_view ref) {
+    const MappedComponent* m = d.find(ref);
+    if (m == nullptr) {
+        std::printf("FATAL: mapped component %.*s missing\n", static_cast<int>(ref.size()), ref.data());
+        std::exit(1);
+    }
+    return *m;
+}
+
+/// Net name on a pad ("" if unbound).
+std::string pad_net(const CircuitGraph& g, const MappedComponent& m, std::uint32_t pad) {
+    const auto id = m.net_of_pad(pad);
+    return id.valid() ? g.net(id).name : std::string{};
+}
+
+/// Pads 1..expected.size() carry exactly these nets ("" = unbound).
+bool pads_are(const CircuitGraph& g, const MappedComponent& m, const std::vector<std::string>& expected) {
+    bool ok = m.footprint.has_value() && m.footprint->pads.size() == expected.size();
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const std::string got = pad_net(g, m, static_cast<std::uint32_t>(i + 1));
+        if (got != expected[i]) {
+            std::printf("  %s pad %zu: expected '%s', got '%s'\n", m.ref.c_str(), i + 1, expected[i].c_str(),
+                        got.c_str());
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool has_warning(const MappedDesign& d, std::string_view ref, std::string_view needle) {
+    return std::ranges::any_of(d.warnings, [&](const auto& w) {
+        return w.ref == ref && w.message.find(needle) != std::string::npos;
+    });
+}
+
+void dump(const MappedDesign& d) {
+    for (const auto& w : d.warnings) std::printf("  map warning [%s] %s\n", w.ref.c_str(), w.message.c_str());
+}
+
+// Split dual op-amp: U1A = non-inverting gain stage (R1/R2), U1B = buffer,
+// Q1 = emitter follower into R4, D1 clamps OUT (cathode on OUT), C2 decouples
+// VCC, C1 filters IN. Dual supply V1 (VCC) / V2 (VEE).
+constexpr std::string_view kAmp = R"(Version 4
+SHEET 1 1600 600
+WIRE 768 48 768 -16
+WIRE 768 -16 832 -16
+WIRE 832 -16 832 64
+FLAG -400 16 VCC
+IOPIN -400 16 BiDir
+FLAG -400 96 0
+FLAG -300 16 0
+FLAG -300 96 VEE
+FLAG 368 80 IN
+IOPIN 368 80 In
+FLAG 368 48 FB
+FLAG 400 32 VCC
+FLAG 400 96 VEE
+FLAG 432 64 MID
+FLAG 516 16 MID
+FLAG 516 96 FB
+FLAG 616 16 FB
+FLAG 616 96 0
+FLAG 768 80 MID
+FLAG 800 32 VCC
+FLAG 800 96 VEE
+FLAG 832 64 BUF
+FLAG 916 16 BUF
+FLAG 916 96 BASE
+FLAG 1064 0 VCC
+FLAG 1000 48 BASE
+FLAG 1064 96 OUT
+FLAG 1116 16 OUT
+IOPIN 1116 16 Out
+FLAG 1116 96 0
+FLAG 1216 0 0
+FLAG 1216 64 OUT
+FLAG 1316 0 VCC
+FLAG 1316 64 0
+FLAG 216 0 IN
+FLAG 216 64 0
+SYMBOL voltage -400 0 R0
+SYMATTR InstName V1
+SYMATTR Value 12
+SYMBOL voltage -300 0 R0
+SYMATTR InstName V2
+SYMATTR Value 12
+SYMBOL Opamps\opamp2 400 0 R0
+SYMATTR InstName U1A
+SYMATTR Value TL072
+SYMBOL res 500 0 R0
+SYMATTR InstName R1
+SYMATTR Value 10k
+SYMBOL res 600 0 R0
+SYMATTR InstName R2
+SYMATTR Value 1k
+SYMBOL Opamps\opamp2 800 0 R0
+SYMATTR InstName U1B
+SYMATTR Value TL072
+SYMBOL res 900 0 R0
+SYMATTR InstName R3
+SYMATTR Value 470
+SYMBOL npn 1000 0 R0
+SYMATTR InstName Q1
+SYMATTR Value 2N3904
+SYMBOL res 1100 0 R0
+SYMATTR InstName R4
+SYMATTR Value 1k
+SYMBOL diode 1200 0 R0
+SYMATTR InstName D1
+SYMATTR Value 1N4148
+SYMBOL polcap 1300 0 R0
+SYMATTR InstName C2
+SYMATTR Value 100µ
+SYMBOL cap 200 0 R0
+SYMATTR InstName C1
+SYMATTR Value 100n
+TEXT 0 300 Left 2 !.tran 10m
+)";
+
+// a) + b) Initial mapping: only U1 and Q1 need review.
+void test_initial_mapping() {
+    const CircuitGraph g = parse_asc(kAmp);
+    CHECK(g.warnings.empty());
+    CHECK(g.components.size() == 11);  // 12 symbols, U1A+U1B -> U1
+
+    const MappedDesign d = ComponentMapper{}.map(g);
+    dump(d);
+    CHECK(d.components.size() == 12);  // + generated I/O header
+
+    // Review lock.
+    CHECK(d.has_unconfirmed_components());
+    CHECK((d.unconfirmed_refs() == std::vector<std::string>{"U1", "Q1"}));
+    for (const char* ref : {"V1", "V2", "R1", "R2", "R3", "R4", "D1", "C1", "C2", "J1"})
+        CHECK(comp(d, ref).confidence == FootprintConfidence::AutoMatched);
+
+    // Suggestions.
+    CHECK(comp(d, "R1").footprint_id == "Resistor_Axial_P7.62mm");
+    CHECK(comp(d, "C1").footprint_id == "Cap_Radial_P2.54mm");
+    CHECK(comp(d, "C2").footprint_id == "Cap_Electrolytic_P2.54mm");
+    CHECK(comp(d, "D1").footprint_id == "Diode_Axial_P7.62mm");
+    CHECK(comp(d, "Q1").footprint_id == "TO-92_Inline_P2.54mm");
+    CHECK(comp(d, "U1").footprint_id == "DIP-8");
+    CHECK(comp(d, "V1").footprint_id == "PinHeader_1x02_P2.54mm");
+
+    // Diode bound BY NAME: Phase 1 has A = pin 1, K = pin 2, but KiCad pad 1
+    // (square) is the cathode.
+    const MappedComponent& d1 = comp(d, "D1");
+    CHECK(g.find_component("D1")->pins.at(0).name == "A");
+    CHECK(pads_are(g, d1, {"OUT", "0"}));
+    CHECK(d1.pin_to_pad.at("K") == 1 && d1.pin_to_pad.at("A") == 2);
+    CHECK(d1.footprint->find_pad(1)->is_pin1_square && d1.footprint->find_pad(1)->name == "K");
+
+    // Polarized cap: + on pad 1 (square).
+    CHECK(pads_are(g, comp(d, "C2"), {"VCC", "0"}));
+    CHECK(comp(d, "C2").footprint->find_pad(1)->name == "+");
+
+    // Transistor default order 1=E, 2=B, 3=C.
+    CHECK(pads_are(g, comp(d, "Q1"), {"OUT", "BASE", "VCC"}));
+
+    // Power headers: pad 1 = +, pad 2 = −, on the board edge.
+    CHECK(pads_are(g, comp(d, "V1"), {"VCC", "0"}));
+    CHECK(pads_are(g, comp(d, "V2"), {"0", "VEE"}));
+    CHECK(comp(d, "V1").is_perimeter_anchored && comp(d, "V2").is_perimeter_anchored);
+    CHECK(comp(d, "V1").pad_labels.at(1) == "VCC");
+
+    // I/O: VCC is already on V1's header, so only IN and OUT get a new header.
+    const MappedComponent& j1 = comp(d, "J1");
+    CHECK(j1.is_generated_io_header && j1.is_perimeter_anchored);
+    CHECK(j1.footprint_id == "PinHeader_1x02_P2.54mm");
+    CHECK(pads_are(g, j1, {"IN", "OUT"}));
+    CHECK(j1.silkscreen_label == "J1: IN/OUT");
+    CHECK(j1.pad_labels.at(1) == "IN" && j1.pad_labels.at(2) == "OUT");
+
+    CHECK(!comp(d, "R1").is_perimeter_anchored && !comp(d, "U1").is_perimeter_anchored);
+}
+
+// c) Confirm U1 and Q1: lock released; exact DIP-8 pinout; labels.
+void test_confirmed_mapping() {
+    const CircuitGraph g = parse_asc(kAmp);
+    OverrideMap ov;
+    ov["U1"] = ComponentOverride{};                 // accept the DIP-8 suggestion
+    ov["q1"] = ComponentOverride{"TO-92_Inline_P2.54mm", {}};  // case-insensitive ref
+    const MappedDesign d = ComponentMapper{}.map(g, ov);
+    dump(d);
+
+    CHECK(!d.has_unconfirmed_components());
+    CHECK(d.unconfirmed_refs().empty());
+
+    // TL072 / LM358: 1=OutA 2=In-A 3=In+A 4=V- 5=In+B 6=In-B 7=OutB 8=V+.
+    const MappedComponent& u1 = comp(d, "U1");
+    CHECK(u1.is_confirmed_by_override && u1.confidence == FootprintConfidence::AutoMatched);
+    CHECK(pads_are(g, u1, {"MID", "FB", "IN", "VEE", "MID", "BUF", "BUF", "VCC"}));
+    // Both units' supply pins collapse onto one physical pad each.
+    CHECK(u1.pin_to_pad.at("A:V+") == 8 && u1.pin_to_pad.at("B:V+") == 8);
+    CHECK(u1.pin_to_pad.at("A:V-") == 4 && u1.pin_to_pad.at("B:V-") == 4);
+    CHECK(u1.pin_to_pad.size() == 10 && u1.pad_nets.size() == 8);
+    CHECK(u1.silkscreen_label == "U1: TL072");
+
+    CHECK(comp(d, "Q1").is_confirmed_by_override);
+    CHECK(pads_are(g, comp(d, "Q1"), {"OUT", "BASE", "VCC"}));
+
+    // Silkscreen.
+    CHECK(comp(d, "R1").silkscreen_label == "R1: 10k");
+    CHECK(comp(d, "R3").silkscreen_label == "R3: 470");
+    CHECK(comp(d, "C2").silkscreen_label == "C2: 100\xC2\xB5");
+    CHECK(comp(d, "V1").silkscreen_label == "V1: 12");
+    CHECK(pcb::footprint::make_silkscreen_label("TP1", "") == "TP1");
+
+    // Perimeter flags: power and I/O headers only.
+    for (const MappedComponent& m : d.components) {
+        const bool header = m.ref == "V1" || m.ref == "V2" || m.ref == "J1";
+        CHECK(m.is_perimeter_anchored == header);
+    }
+
+    // Every pin of every schematic component landed on exactly one pad.
+    for (const auto& c : g.components) {
+        const MappedComponent& m = comp(d, c.ref);
+        for (const auto& p : c.pins) {
+            const auto it = m.pin_to_pad.find(pcb::footprint::pin_key(p));
+            CHECK(it != m.pin_to_pad.end() && m.net_of_pad(it->second) == p.net);
+        }
+    }
+}
+
+// d) Single op-amps, transistor pin-order overrides, unknown symbols, I/O split.
+void test_single_opamp_overrides_unknown() {
+    constexpr std::string_view kAsc = R"(Version 4
+FLAG -32 80 P
+FLAG -32 48 N
+FLAG 0 32 VCC
+FLAG 0 96 VEE
+FLAG 32 64 O
+FLAG 168 80 P
+FLAG 168 48 N2
+FLAG 232 64 O2
+FLAG 516 0 O
+FLAG 516 64 0
+FLAG 664 0 VCC
+FLAG 600 48 O2
+FLAG 664 96 E
+SYMBOL Opamps\UniversalOpamp2 0 0 R0
+SYMATTR InstName U2
+SYMATTR Value TL071
+SYMBOL Opamps\opamp 200 0 R0
+SYMATTR InstName U3
+SYMBOL mychip 400 400 R0
+SYMATTR InstName X1
+SYMATTR Value mychip
+SYMBOL LED 500 0 R0
+SYMATTR InstName D2
+SYMBOL npn 600 0 R0
+SYMATTR InstName Q2
+SYMATTR Value BC547
+)";
+    const CircuitGraph g = parse_asc(kAsc);
+    const MappedDesign d0 = ComponentMapper{}.map(g);
+    dump(d0);
+
+    // LM741 / TL071: 2=In- 3=In+ 4=V- 6=Out 7=V+, pads 1/5/8 unbound.
+    CHECK(pads_are(g, comp(d0, "U2"), {"", "N", "P", "VEE", "", "O", "VCC", ""}));
+    CHECK(comp(d0, "U2").confidence == FootprintConfidence::NeedsReview);
+    // 3-pin "opamp": same pads, no supply, with a warning.
+    CHECK(pads_are(g, comp(d0, "U3"), {"", "N2", "P", "", "", "O2", "", ""}));
+    CHECK(has_warning(d0, "U3", "no supply pins"));
+    // LED by name: K -> pad 1.
+    CHECK(comp(d0, "D2").footprint_id == "LED_5mm_P2.54mm");
+    CHECK(pads_are(g, comp(d0, "D2"), {"0", "O"}));
+    CHECK(comp(d0, "D2").silkscreen_label == "D2");
+    // Unknown symbol: unresolved, flagged, no crash.
+    const MappedComponent& x1 = comp(d0, "X1");
+    CHECK(!x1.is_resolved() && x1.footprint_id.empty() && x1.pad_nets.empty());
+    CHECK(x1.confidence == FootprintConfidence::NeedsReview);
+    CHECK(has_warning(d0, "X1", "no known pins"));
+    CHECK((d0.unconfirmed_refs() == std::vector<std::string>{"U2", "U3", "X1", "Q2"}));
+    CHECK(d0.find("J1") == nullptr);  // no IOPINs
+
+    // BC547 is C-B-E, not the default E-B-C: full custom order.
+    OverrideMap ov;
+    ov["U2"] = {};
+    ov["U3"] = {};
+    ov["X1"] = ComponentOverride{"DIP-8", {}};
+    ov["Q2"] = ComponentOverride{std::nullopt, {{"C", 1}, {"B", 2}, {"E", 3}}};
+    const MappedDesign d1 = ComponentMapper{}.map(g, ov);
+    dump(d1);
+    CHECK(!d1.has_unconfirmed_components());
+    CHECK(pads_are(g, comp(d1, "Q2"), {"VCC", "O2", "E"}));
+    CHECK(comp(d1, "Q2").pin_to_pad.at("C") == 1);
+    CHECK(comp(d1, "X1").is_resolved() && comp(d1, "X1").footprint_id == "DIP-8");
+    CHECK(comp(d1, "X1").pad_nets.empty());
+    CHECK(has_warning(d1, "X1", "left unconnected"));
+
+    // Bad overrides keep the lock: partial map shorts pad 1, unknown footprint,
+    // unknown pin, unknown ref.
+    OverrideMap bad;
+    bad["Q2"] = ComponentOverride{std::nullopt, {{"C", 1}}};  // E is still on pad 1
+    bad["X1"] = ComponentOverride{"DIP-99", {}};
+    bad["U2"] = ComponentOverride{std::nullopt, {{"Vcc", 8}}};
+    bad["R99"] = {};
+    const MappedDesign d2 = ComponentMapper{}.map(g, bad);
+    CHECK(d2.has_unconfirmed_components());
+    CHECK(comp(d2, "Q2").confidence == FootprintConfidence::NeedsReview);
+    CHECK(has_warning(d2, "Q2", "would join nets"));
+    CHECK(comp(d2, "X1").confidence == FootprintConfidence::NeedsReview && !comp(d2, "X1").is_resolved());
+    CHECK(has_warning(d2, "X1", "unknown footprint 'DIP-99'"));
+    CHECK(comp(d2, "U2").confidence == FootprintConfidence::NeedsReview);
+    CHECK(has_warning(d2, "U2", "unknown pin 'Vcc'"));
+    CHECK(has_warning(d2, "R99", "ignored"));
+    // U3 has no override here, the other three were rejected: all four stay locked.
+    CHECK((d2.unconfirmed_refs() == std::vector<std::string>{"U2", "U3", "X1", "Q2"}));
+    CHECK(comp(d2, "D2").confidence == FootprintConfidence::AutoMatched);
+}
+
+// d) Ten I/O nets: headers split at 8 pins, deterministic order and refs.
+void test_io_header_split() {
+    std::string asc = "Version 4\n";
+    for (int k = 0; k < 5; ++k) {
+        const int x = k * 200 + 16;
+        const std::string a = "S" + std::to_string(2 * k + 1), b = "S" + std::to_string(2 * k + 2);
+        asc += "FLAG " + std::to_string(x) + " 16 " + a + "\nIOPIN " + std::to_string(x) + " 16 BiDir\n";
+        asc += "FLAG " + std::to_string(x) + " 96 " + b + "\nIOPIN " + std::to_string(x) + " 96 BiDir\n";
+        asc += "SYMBOL res " + std::to_string(k * 200) + " 0 R0\nSYMATTR InstName R" + std::to_string(k + 1) +
+               "\nSYMATTR Value 1k\n";
+    }
+    const CircuitGraph g = parse_asc(asc);
+    CHECK(g.external_ports.size() == 10);
+    const MappedDesign d = ComponentMapper{}.map(g);
+    CHECK(!d.has_unconfirmed_components());
+    CHECK(d.components.size() == 7);
+    const MappedComponent& j1 = comp(d, "J1");
+    const MappedComponent& j2 = comp(d, "J2");
+    CHECK(j1.footprint_id == "PinHeader_1x08_P2.54mm" && j2.footprint_id == "PinHeader_1x02_P2.54mm");
+    CHECK(pads_are(g, j1, {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"}));
+    CHECK(pads_are(g, j2, {"S9", "S10"}));
+    CHECK(j2.silkscreen_label == "J2: S9/S10");
+    CHECK(j1.is_perimeter_anchored && j2.is_perimeter_anchored);
+    CHECK(j1.confidence == FootprintConfidence::AutoMatched);
+
+    // Deterministic: same input, same output.
+    const MappedDesign again = ComponentMapper{}.map(g);
+    CHECK(again.components.size() == d.components.size());
+    for (std::size_t i = 0; i < d.components.size(); ++i) {
+        CHECK(again.components[i].ref == d.components[i].ref);
+        CHECK(again.components[i].pad_nets == d.components[i].pad_nets);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_initial_mapping();
+    test_confirmed_mapping();
+    test_single_opamp_overrides_unknown();
+    test_io_header_split();
+
+    if (failures == 0) std::printf("component_mapper_test: all checks passed\n");
+    else std::printf("component_mapper_test: %d check(s) FAILED\n", failures);
+    return failures == 0 ? 0 : 1;
+}
