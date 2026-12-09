@@ -372,8 +372,9 @@ struct GuiState {
 /// @return "[HH:MM:SS] " for the current local time. O(1).
 [[nodiscard]] std::string timestamp();
 
-/// @brief The board used for a 2-layer B.Cu ground pour: the 1-layer
-///        physical board (pads, keepouts) plus one netted round pad per via
+/// @brief The board used for a 2-layer B.Cu ground pour: the B.Cu side of
+///        the physical board (THT pads, keepouts — NOT the F.Cu-only SMD
+///        lands, which have no copper on B.Cu) plus one netted round pad per via
 ///        (diameter rules.via_diameter, drill rules.via_drill), so foreign
 ///        vias become pour cutouts and GND vias get thermal reliefs.
 /// @param paths 2-layer routes (LayerId 1 = B.Cu).

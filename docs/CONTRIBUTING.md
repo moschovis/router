@@ -1,7 +1,7 @@
 # Contributing
 
-This project turns an LTspice schematic into a routed through-hole PCB, fully
-offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
+This project turns an LTspice schematic into a routed PCB (through-hole parts,
+plus SOIC-8 / SOIC-14 surface-mount op-amps since Phase 6B), fully offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 
 | Phase | Scope                                   | Location           | Status |
 |-------|-----------------------------------------|--------------------|--------|
@@ -19,6 +19,7 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 5B    | Dear ImGui GUI: state model, review table, pipeline runner | `src/gui/` | done |
 | 5C    | Board canvas, 1-layer deadlock dialog, 2-layer Gerber/drill, static build | `src/gui/`, `src/export/fabrication_exporter.*` | done |
 | 6A    | Native file browser, drag-and-drop `.asc`, layer clarity + DRC markers, post-route connectivity/DRC checker, op-amp pin audit | `src/gui/file_dialog.*`, `src/gui/`, `src/router/drc_checker.*`, `src/spice/`, `src/footprint/` | done |
+| 6B    | Recursive `.asy` discovery + op-amp name fallback, zero-pin IC guard, SOIC-8/SOIC-14 SMD op-amps (footprints, pinouts, 0.127 mm router grid, single-layer lands in router/DRC/Gerber/drill/KiCad/canvas) | `src/spice/asc_parser.*`, `src/footprint/`, `src/router/board_bridge.*`, `src/router/drc_checker.*`, `src/export/`, `src/gui/` | done |
 
 ## Quality standard (required for every commit, and for Phases 3 to 6)
 
@@ -89,6 +90,19 @@ Phase-specific topics that must be documented this way:
   - the Union-Find connectivity rule and how an unconnected pin is decided;
   - op-amp pins bound by role (In+ 3, In- 2, V- 4, OUT 6, V+ 7 on DIP-8),
     never by SPICE order.
+- **Phase 6B (`.asy` discovery / SMD):**
+  - the symbol discovery order (explicit paths, the schematic's folder
+    tree, built-ins, installed LTspice libraries, op-amp name fallback), the
+    recursion bounds, and why built-ins come before the installed library;
+  - the zero-pin IC guard in the mapper and the floating-IC check in the DRC;
+  - how op-amp package capacity is decided (part number or unit count) and
+    the shared DIP / SOIC pinouts (single, dual, quad);
+  - the SMD land model: `MountType::SMD`, `width_nm` × `height_nm`, drill 0,
+    width/height swap at 90° / 270°, no pad growth from `min_pad_diameter`;
+  - the mount layer (F.Cu on 2 layers, B.Cu on 1) in the bridge, DRC,
+    Gerber, KiCad writer and canvas, and why a land never bridges layers;
+  - the 0.127 mm router grid and the access-node clearance arithmetic for
+    1.27 mm pitch lands; the LabDIY + SMD warning.
 
 ### 3. Zero warnings, all tests passing
 

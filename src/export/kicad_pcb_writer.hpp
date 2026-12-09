@@ -70,6 +70,11 @@
 //     polarity pads are `rect` with the inscribed square ⌊d/√2⌋ — the same
 //     geometry as the Gerber export, so the copper stays inside the disk
 //     every clearance was computed for.
+//   * SMD lands (Phase 6B): (pad "<n>" smd rect (at x y rot) (size w h)
+//     (layers "F.Cu" "F.Paste" "F.Mask")) with no (drill ...); "B.Cu"
+//     "B.Paste" "B.Mask" on a 1-layer board, whose only copper is B.Cu.
+//     The size is the unrotated land: KiCad applies the pad angle itself.
+//     A footprint with any SMD land gets (attr smd) instead of through_hole.
 //   * Copper layers of `paths`: on a 1-layer board LayerId 0 is "B.Cu"
 //     (single-sided, BoardBridge convention); on a 2-layer board 0 is "F.Cu"
 //     and 1 is "B.Cu". More than 2 copper layers is not supported.

@@ -255,11 +255,17 @@ void test_mounting_hole_and_library() {
     CHECK(fp("Diode_Axial_P7.62mm").find_pad(1)->name == "K" && fp("Diode_Axial_P7.62mm").find_pad(1)->is_pin1_square);
     CHECK(fp("Cap_Electrolytic_P2.54mm").find_pad(1)->name == "+");
 
-    // Every pad of every built-in sits exactly on the 2.54 mm grid, and the
-    // footprint extent covers all copper.
+    // Every THT pad of every built-in sits exactly on the 2.54 mm grid; SMD
+    // lands (SOIC) on the 1.27 mm pitch along y, undrilled, with a size; and
+    // the footprint extent covers all copper.
     for (const FootprintDef& f : builtin_footprints()) {
         CHECK(!f.pads.empty());
         for (const PadDef& p : f.pads) {
+            if (p.is_smd()) {
+                CHECK(p.pos.y % pcb::footprint::kSoicPitchNm == 0);
+                CHECK(p.drill == 0 && p.width_nm > 0 && p.height_nm > 0);
+                continue;
+            }
             CHECK(p.pos.x % kGridPitch == 0 && p.pos.y % kGridPitch == 0);
             CHECK(p.drill > 0 && p.diameter >= p.drill);
         }

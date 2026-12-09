@@ -14,12 +14,22 @@
 //   to the router's own success flag. DrcChecker rebuilds the copper from
 //   exactly the inputs the exporters receive and checks it from scratch.
 //
-// Physical model (all features are "capsules": a segment swept by a disk)
+// Physical model (features are "capsules": a segment swept by a disk, or
+// axis-aligned rectangles for SMD lands)
 //   * track segment   : capsule, radius = track_width / 2, ONE layer;
 //   * via             : disk (degenerate capsule), radius = via_diameter / 2,
 //                       every copper layer (plated barrel);
 //   * component pad   : disk of the manufactured land (effective_pad_diameter,
 //                       as BoardBridge::to_board), every copper layer (THT);
+//   * SMD land        : RECTANGLE (rotated width × height, as to_board) on
+//                       its ONE mount layer — F.Cu on 2 layers, B.Cu on 1.
+//                       drill == 0 never makes it a through-hole: it neither
+//                       bridges layers nor meets copper on the other layer,
+//                       so a B.Cu track under a F.Cu SOIC is legal and does
+//                       NOT connect to it (only a via can). Distances: rect
+//                       to capsule = distance from the rectangle to the
+//                       capsule axis (0 if the axis enters it) − radius;
+//                       rect to rect = Euclidean gap of the two boxes;
 //   * wire-jumper pad : disk of WireJumper::pad_diameter_nm, every copper
 //                       layer; the two pads of a jumper are joined by the
 //                       wire itself (electrically, not as copper geometry);
@@ -48,6 +58,11 @@
 //      unique largest group is "connected", every pin outside it is
 //      reported. If there is no unique largest group (e.g. a broken 2-pin
 //      net) every pin of the net is reported: none of them reaches the rest.
+//   4. Floating ICs (Phase 6B zero-pin guard): a placed IC ("U"/"X"
+//      designator or IC category) with ≥ 2 copper pads of which none carries
+//      a net is reported — typically a symbol whose .asy was not found, so
+//      the netlist has no pins for it. Such a board fails, because the pin
+//      check above cannot see pins that have no net at all.
 //
 // Units & coordinate conventions
 //   Board frame, integer nanometres (pcb::Coord = int64_t), y up, origin at
@@ -128,18 +143,31 @@ struct UnconnectedPin {
     std::string message;    ///< "Unconnected pin: U1 pin 3 on net IN"
 };
 
+/// @brief A placed IC none of whose pads is connected to any net.
+struct FloatingIc {
+    std::string ref;            ///< designator, e.g. "U2"
+    std::string footprint_id;   ///< e.g. "DIP-8"
+    std::size_t pad_count = 0;  ///< copper pads of the footprint
+    Point       position{};     ///< pad 1 (nm)
+    std::string message;        ///< "IC U2 has 0 mapped pins (...)"
+};
+
 /// @brief Result of DrcChecker::verify().
 struct DrcReport {
     std::vector<DrcViolation>   violations;        ///< sorted by kind, then location
     std::vector<UnconnectedPin> unconnected_pins;  ///< sorted by net, ref, pin
+    std::vector<FloatingIc>     floating_ics;      ///< ICs with 0 connected nets, in placement order
     std::size_t                 feature_count = 0;   ///< copper + obstacle features checked
     std::size_t                 pair_count = 0;      ///< candidate pairs tested exactly
     std::size_t                 net_count = 0;       ///< nets with ≥ 2 pins checked for continuity
     std::size_t                 pin_count = 0;       ///< pins of those nets
     std::size_t                 connected_net_count = 0;  ///< nets whose pins are all on one copper island
 
-    /// @return true if there is no violation and no unconnected pin. O(1).
-    [[nodiscard]] bool passed() const noexcept { return violations.empty() && unconnected_pins.empty(); }
+    /// @return true if there is no violation, no unconnected pin and no
+    ///         floating IC. O(1).
+    [[nodiscard]] bool passed() const noexcept {
+        return violations.empty() && unconnected_pins.empty() && floating_ics.empty();
+    }
     /// @return Number of Short violations. O(V).
     [[nodiscard]] std::size_t short_count() const noexcept;
     /// @brief One summary line, then at most `max_details` diagnostic lines.

@@ -11,7 +11,8 @@
 //
 // Units & conventions
 //   Grid cells (see grid3d.hpp); costs are dimensionless floats in units of
-//   one orthogonal grid step (0.1 mm by default).
+//   one orthogonal grid step (0.127 mm for the LTspice pipeline, 0.1 mm for
+//   DSN boards without a grid).
 //
 // ─── Moves and turn/via penalties ────────────────────────────────────────────
 //   orthogonal (±x, ±y) on the same layer    cost ortho  (1)
@@ -99,7 +100,8 @@ struct SearchCosts {
     float ortho          = 1.0f;        ///< orthogonal step
     float diag           = 1.41421356f; ///< diagonal step (√2)
     /// Base via cost in track steps: 20 -> a via only pays off if it saves
-    /// > 2 mm of planar route (0.1 mm grid), or > 8 mm against the layer bias.
+    /// > 2 mm of planar route (0.1 mm grid; 2.54 mm on the 0.127 mm grid), or
+    /// 4× that against the layer bias.
     float via            = 20.0f;
     float history_factor = 1.0f;   ///< weight of GridCell::history_cost
 

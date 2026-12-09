@@ -41,14 +41,26 @@ namespace {
 }
 [[nodiscard]] bool on_top(LayerId l, int copper_layers) noexcept { return copper_layers == 2 && l.index() == 0; }
 
-/// Flashes every plated component pad (THT copper exists on both sides).
-void flash_component_pads(GerberWriter& g, const placer::PlacedBoard& placed, const footprint::DesignRules& rules) {
+/// Flashes the plated component pads of one copper layer. THT copper
+/// exists on both sides, so it is flashed on every layer; an SMD land only
+/// on its mount layer (`smd_layer`: F.Cu of a 2-layer board, B.Cu of a
+/// 1-layer board), with a rectangular aperture of its rotated size.
+void flash_component_pads(GerberWriter& g, const placer::PlacedBoard& placed, const footprint::DesignRules& rules,
+                          bool smd_layer) {
     for (const placer::PlacedComponent& c : placed.components) {
         const footprint::FootprintDef& fp = c.footprint();
         const std::vector<Point> pos = c.absolute_pad_positions();
+        const bool swap = footprint::swaps_axes(placer::to_footprint_rotation(c.rotation));
         for (std::size_t i = 0; i < fp.pads.size(); ++i) {
             const footprint::PadDef& pd = fp.pads[i];
             if (!pd.plated) continue;  // NPTH holes have no copper
+            if (pd.is_smd()) {
+                // %ADDnnR,<w>X<h>*%: the land as is, w/h swapped at 90°.
+                if (smd_layer)
+                    g.flash(swap ? g.rect_aperture(pd.height_nm, pd.width_nm) : g.rect_aperture(pd.width_nm, pd.height_nm),
+                            pos[i]);
+                continue;
+            }
             const Coord d = footprint::effective_pad_diameter(pd, rules);
             if (pd.is_pin1_square) {
                 const Coord side = FabricationExporter::inscribed_square_side(d);
@@ -126,8 +138,9 @@ std::string FabricationExporter::bottom_copper(const placer::PlacedBoard& placed
         const auto loop = rect_loop(b);
         g.region(loop);
     }
-    // 2. Component pads (NPTH holes have no copper).
-    flash_component_pads(g, placed, rules);
+    // 2. Component pads (NPTH holes have no copper; SMD lands only on a
+    //    1-layer board, where B.Cu is their mount layer).
+    flash_component_pads(g, placed, rules, copper_layer_count == 1);
     // 3. Jumper lands (a hole shared by two jumpers is flashed once).
     std::set<Point> lands;
     for (const router::WireJumper& j : jumpers)
@@ -152,7 +165,7 @@ std::string FabricationExporter::top_copper(const placer::PlacedBoard& placed,
                                             const std::vector<router::RoutePath>& paths,
                                             const footprint::DesignRules& rules) {
     GerberWriter g{"Copper,L1,Top", "F.Cu top copper (2-layer board)"};
-    flash_component_pads(g, placed, rules);
+    flash_component_pads(g, placed, rules, true);  // F.Cu is the SMD mount layer of a 2-layer board
     const int track = g.circle_aperture(rules.track_width);
     for (const router::RoutePath& p : paths)
         for (const router::TrackPolyline& t : p.tracks)
@@ -224,7 +237,10 @@ DrillWriter FabricationExporter::drill(const placer::PlacedBoard& placed,
     for (const placer::PlacedComponent& c : placed.components) {
         const footprint::FootprintDef& fp = c.footprint();
         const std::vector<Point> pos = c.absolute_pad_positions();
-        for (std::size_t i = 0; i < fp.pads.size(); ++i) d.add_hole(pos[i], fp.pads[i].drill, fp.pads[i].plated);
+        for (std::size_t i = 0; i < fp.pads.size(); ++i) {
+            if (fp.pads[i].is_smd() || fp.pads[i].drill == 0) continue;  // SMD lands: nothing to drill
+            d.add_hole(pos[i], fp.pads[i].drill, fp.pads[i].plated);
+        }
     }
     for (const router::WireJumper& j : jumpers) {
         d.add_hole(j.pad1, j.drill_diameter_nm, true);

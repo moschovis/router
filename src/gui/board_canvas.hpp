@@ -28,6 +28,9 @@
 // Layer stack (drawn bottom to top, as seen from the component side)
 //   pour (B.Cu, translucent) → B.Cu tracks (blue) → F.Cu tracks (red, 2-layer)
 //   → pads / vias (copper + dark drill) → M3 holes → silkscreen bodies and
+//   (SMD lands, Phase 6B: filled rectangles of the rotated land size in
+//   their mount layer's colour — F.Cu red on 2 layers, B.Cu blue on 1 —
+//   with no drill dot, shown only while that copper layer is enabled)
 //   text → wire jumpers (yellow) → airwires (green) → DRC / conflict markers
 //   → cursor read-out.
 //   Each track polyline is ONE thick AddPolyline (joined, so a translucent

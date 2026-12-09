@@ -33,6 +33,10 @@ constexpr ImU32 kSpoke      = IM_COL32(70, 125, 235, 150);
 constexpr ImU32 kBackCu     = IM_COL32(70, 120, 235, 200);
 constexpr ImU32 kFrontCu    = IM_COL32(235, 55, 50, 150);
 constexpr ImU32 kPadCu      = IM_COL32(200, 165, 60, 255);  // tinned THT pad
+// SMD lands: their mount layer's hue, nearly opaque so a land reads as solid
+// copper above the translucent tracks of the same layer.
+constexpr ImU32 kFrontSmd   = IM_COL32(235, 55, 50, 235);
+constexpr ImU32 kBackSmd    = IM_COL32(70, 120, 235, 235);
 constexpr ImU32 kVia        = IM_COL32(190, 190, 120, 255);
 constexpr ImU32 kDrill      = IM_COL32(15, 15, 15, 255);
 constexpr ImU32 kSilk       = IM_COL32(235, 235, 210, 230);
@@ -130,6 +134,17 @@ struct Painter {
         }
         const float dr = px(drill) * 0.5f;
         if (dr >= 1.0f) dl->AddCircleFilled(p, dr, kDrill);
+    }
+
+    /// SMD land: filled rectangle w × h (nm, already rotated) centred on c, no drill.
+    void smd_land(Point c, Coord w, Coord h, ImU32 col) const {
+        const Box b = Box::centered(c, w, h);
+        const ImVec2 p0 = pt(b.min), p1 = pt(b.max);
+        if (!visible(p0, p1)) return;
+        // At low zoom keep at least 1.5 px per side, so the land stays visible.
+        const ImVec2 m{(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f};
+        const float hx = std::max(0.75f, std::abs(p1.x - p0.x) * 0.5f), hy = std::max(0.75f, std::abs(p1.y - p0.y) * 0.5f);
+        dl->AddRectFilled({m.x - hx, m.y - hy}, {m.x + hx, m.y + hy}, col);
     }
 
     /// Text centred at `c` with a height of `height_nm`, skipped if too small to read.
@@ -297,8 +312,17 @@ void BoardCanvas::draw(const GuiState& s) {
             if (!c.component.is_resolved()) continue;
             const auto& defs = c.footprint().pads;
             const std::vector<Point> pos = c.absolute_pad_positions();
+            const bool swap = footprint::swaps_axes(placer::to_footprint_rotation(c.rotation));
             for (std::size_t i = 0; i < defs.size(); ++i) {
                 const footprint::PadDef& d = defs[i];
+                if (d.is_smd()) {
+                    // Mount layer: F.Cu on a 2-layer board, B.Cu (the only copper) on 1.
+                    const bool front = two;
+                    if (front ? !layers_.front_copper : !layers_.back_copper) continue;
+                    g.smd_land(pos[i], swap ? d.height_nm : d.width_nm, swap ? d.width_nm : d.height_nm,
+                               front ? kFrontSmd : kBackSmd);
+                    continue;
+                }
                 if (!d.plated) {
                     g.pad(pos[i], d.drill, d.drill, false, kHole);
                     continue;

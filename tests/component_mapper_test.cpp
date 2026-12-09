@@ -311,12 +311,15 @@ SYMATTR Value BC547
     ov["Q2"] = ComponentOverride{std::nullopt, {{"C", 1}, {"B", 2}, {"E", 3}}};
     const MappedDesign d1 = ComponentMapper{}.map(g, ov);
     dump(d1);
-    CHECK(!d1.has_unconfirmed_components());
+    // Phase 6B zero-pin guard: X1 has no pins (no .asy), so even with a
+    // footprint override it stays locked — a floating IC must never pass.
+    CHECK((d1.unconfirmed_refs() == std::vector<std::string>{"X1"}));
     CHECK(pads_are(g, comp(d1, "Q2"), {"VCC", "O2", "E"}));
     CHECK(comp(d1, "Q2").pin_to_pad.at("C") == 1);
     CHECK(comp(d1, "X1").is_resolved() && comp(d1, "X1").footprint_id == "DIP-8");
     CHECK(comp(d1, "X1").pad_nets.empty());
     CHECK(has_warning(d1, "X1", "left unconnected"));
+    CHECK(has_warning(d1, "X1", "IC X1 has 0 mapped pins (symbol .asy missing or unmapped)"));
 
     // Bad overrides keep the lock: partial map shorts pad 1, unknown footprint,
     // unknown pin, unknown ref.

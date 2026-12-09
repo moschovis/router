@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -75,6 +76,35 @@ namespace {
     std::string_view dir = path.substr(0, slash);
     if (const std::size_t up = dir.find_last_of("\\/"); up != std::string_view::npos) dir.remove_prefix(up + 1);
     return iequals(dir, "Opamps");
+}
+
+/// @brief Lower-case "<name>.asy" path -> all matching files below a root.
+///        Built by a bounded recursive walk (depth and entry caps from the
+///        header); errors (permissions, races) skip the entry, never throw.
+///        O(entries visited); paths sorted for a deterministic first match.
+[[nodiscard]] std::map<std::string, std::vector<std::filesystem::path>> index_asy_files(
+    const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    std::map<std::string, std::vector<fs::path>> idx;
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return idx;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+    std::size_t visited = 0;
+    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        if (++visited > kMaxSymbolSearchEntries) break;
+        if (it.depth() >= kMaxSymbolSearchDepth) it.disable_recursion_pending();
+        std::error_code fe;
+        if (!it->is_regular_file(fe)) continue;
+        const fs::path& p = it->path();
+        std::string ext = p.extension().string();
+        for (char& c : ext) c = ascii_lower(c);
+        if (ext != ".asy") continue;
+        std::string key = p.filename().string();
+        for (char& c : key) c = ascii_lower(c);
+        idx[key].push_back(p);
+    }
+    for (auto& [k, v] : idx) std::ranges::sort(v);
+    return idx;
 }
 
 [[nodiscard]] std::optional<std::int32_t> parse_int(std::string_view s) noexcept {
@@ -242,6 +272,7 @@ struct RawSymbol {
     std::string inst_name;
     std::string value;
     std::string prefix;
+    std::string spice_model;  ///< SYMATTR SpiceModel (vendor op-amps name the part here)
     std::size_t line = 0;
 };
 
@@ -345,6 +376,7 @@ private:
                     else if (iequals(key, "Value2") && !val.empty())
                         current->value += (current->value.empty() ? "" : " ") + std::string{val};
                     else if (iequals(key, "Prefix")) current->prefix = std::string{val};
+                    else if (iequals(key, "SpiceModel")) current->spice_model = std::string{val};
                     break;
                 }
                 case AscRecordKind::Text: {
@@ -384,8 +416,46 @@ private:
 
     // -- 2. symbols -> components ---------------------------------------------
 
-    /// @brief Symbol geometry: a .asy from the search paths first, else the
-    ///        built-in table. Cached per symbol name. @return nullptr if unknown.
+    /// @brief Tries <dir>/<rel>.asy and <dir>/<base>.asy. @return The parsed symbol or nullopt.
+    static std::optional<SymbolDef> load_direct(const std::filesystem::path& dir, const std::string& rel,
+                                                const std::string& base) {
+        for (const auto& cand : {dir / (rel + ".asy"), dir / (base + ".asy")}) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(cand, ec)) continue;
+            if (auto bytes = read_file_bytes(cand))
+                if (auto def = parse_asy(*bytes, base)) return def;
+        }
+        return std::nullopt;
+    }
+
+    /// @brief Direct lookup, then the (lazily built, cached) recursive index
+    ///        of `root`: a match whose path ends in <rel>.asy is preferred
+    ///        (e.g. ".../OpAmps/LT1001.asy" for "Opamps\LT1001"), else the
+    ///        first in sorted order. @return The parsed symbol or nullopt.
+    std::optional<SymbolDef> load_recursive(const std::filesystem::path& root, const std::string& rel,
+                                            const std::string& base) {
+        if (auto def = load_direct(root, rel, base)) return def;
+        const std::string key = root.generic_string();
+        auto it = asy_index_.find(key);
+        if (it == asy_index_.end()) it = asy_index_.emplace(key, index_asy_files(root)).first;
+        const auto hit = it->second.find(to_lower(base) + ".asy");
+        if (hit == it->second.end()) return std::nullopt;
+        const std::string tail = "/" + to_lower(rel) + ".asy";
+        std::vector<std::filesystem::path> order;
+        for (const auto& p : hit->second)  // preferred matches first, sorted order otherwise
+            if (to_lower(p.generic_string()).ends_with(tail)) order.push_back(p);
+        for (const auto& p : hit->second)
+            if (std::ranges::find(order, p) == order.end()) order.push_back(p);
+        for (const auto& p : order)
+            if (auto bytes = read_file_bytes(p))
+                if (auto def = parse_asy(*bytes, base)) return def;
+        return std::nullopt;
+    }
+
+    /// @brief Symbol geometry in the discovery order of the header (a..d).
+    ///        Cached per symbol name. @return nullptr if unknown (the op-amp
+    ///        fallback e. depends on the instance and is applied by
+    ///        build_components()).
     const SymbolDef* resolve_symbol(const std::string& symbol) {
         const std::string key = to_lower(symbol);
         if (auto it = symbol_cache_.find(key); it != symbol_cache_.end())
@@ -393,35 +463,44 @@ private:
 
         std::optional<SymbolDef> def;
         std::string rel = symbol;
-        std::ranges::replace(rel, '\\', '/');
+        std::ranges::replace(rel, '\\', '/');  // LTspice stores "Opamps\LT1001"
         const std::string base{symbol_basename(symbol)};
-        for (const auto& dir : opt_.symbol_search_paths) {
-            for (const auto& cand : {dir / (rel + ".asy"), dir / (base + ".asy")}) {
-                std::error_code ec;
-                if (!std::filesystem::is_regular_file(cand, ec)) continue;
-                if (auto bytes = read_file_bytes(cand)) def = parse_asy(*bytes, base);
-                if (def) break;
-            }
-            if (def) break;
-        }
-        if (!def) {
+        for (const auto& dir : opt_.symbol_search_paths)  // a. explicit, direct
+            if (!def) def = load_direct(dir, rel, base);
+        for (const auto& dir : opt_.recursive_symbol_roots)  // b. .asc folder tree
+            if (!def) def = load_recursive(dir, rel, base);
+        if (!def)  // c. stock symbols
             if (const SymbolDef* b = find_builtin_symbol(symbol)) def = *b;
-        }
-        if (!def && is_opamp_library_symbol(symbol)) {
-            // A named op-amp of LTspice's "Opamps" library (LT1001, LT1028,
-            // ...) whose .asy is not on the search path. The stock single
-            // op-amp symbols share opamp2's pin frame, so assume it rather
-            // than drop all five connections; the part stays NeedsReview
-            // (not a standard symbol) and build_components() warns.
-            const SymbolDef* o2 = find_builtin_symbol("opamp2");
-            def = *o2;
-            def->name = to_lower(base);
-            def->builtin = false;
-            assumed_opamp_geometry_.insert(key);
-        }
+        if (!def && opt_.search_ltspice_libraries)  // d. installed LTspice libraries
+            for (const auto& dir : ltspice_library_symbol_dirs())
+                if (!def) def = load_recursive(dir, rel, base);
         auto [it, inserted] = symbol_cache_.emplace(key, std::move(def));
         (void)inserted;
         return it->second ? &*it->second : nullptr;
+    }
+
+    /// @brief e. Op-amp fallback for an instance whose symbol has no .asy:
+    ///        the Opamps library folder, or an op-amp part number in the
+    ///        symbol name, Value or SpiceModel. Only for parts that may be
+    ///        ICs (IC / Unknown category), so a resistor valued "LT1..." is
+    ///        never turned into an op-amp. @return opamp2's geometry or nullptr.
+    const SymbolDef* opamp_fallback(const RawSymbol& s, ComponentCategory cat) {
+        if (cat != ComponentCategory::IC && cat != ComponentCategory::Unknown) return nullptr;
+        if (!is_opamp_library_symbol(s.symbol) && !looks_like_opamp_part(s.symbol) &&
+            !looks_like_opamp_part(s.value) && !looks_like_opamp_part(s.spice_model))
+            return nullptr;
+        // The stock single op-amp symbols (opamp2, LT1001, TLC2274's unit, ...)
+        // share opamp2's pin frame, so assume it rather than drop all five
+        // connections. The part stays NeedsReview (not a standard symbol).
+        const std::string key = to_lower(s.symbol);
+        auto it = assumed_opamp_geometry_.find(key);
+        if (it == assumed_opamp_geometry_.end()) {
+            SymbolDef d = *find_builtin_symbol("opamp2");
+            d.name = to_lower(symbol_basename(s.symbol));
+            d.builtin = false;
+            it = assumed_opamp_geometry_.emplace(key, std::move(d)).first;
+        }
+        return &it->second;
     }
 
     /// @brief Union-Find element for a schematic point; coincident points
@@ -454,6 +533,7 @@ private:
 
             const SymbolDef* def = resolve_symbol(s.symbol);
             const SymbolDef* standard = find_builtin_symbol(s.symbol);
+            bool assumed_opamp = false;
             if (standard != nullptr) {
                 c.category = standard->category;
                 c.confidence = default_confidence(c.category);
@@ -470,6 +550,10 @@ private:
             c.is_external_io = is_external_category(c.category);
 
             if (def == nullptr) {
+                def = opamp_fallback(s, c.category);
+                assumed_opamp = def != nullptr;
+            }
+            if (def == nullptr) {
                 const std::string base{symbol_basename(s.symbol)};
                 const bool is_subckt = std::ranges::any_of(
                     g_.subcircuit_names, [&](const std::string& n) { return iequals(n, base); });
@@ -478,10 +562,10 @@ private:
                                  ": no pin geometry, its connections cannot be extracted"
                                  " (provide the .asy via the symbol search path)");
             } else {
-                if (assumed_opamp_geometry_.contains(to_lower(s.symbol)))
+                if (assumed_opamp)
                     warn(s.line, "symbol '" + s.symbol + "' for " + c.ref +
-                                     " not found: assuming the opamp2 pin frame (In+, In-, V+, V-, OUT);"
-                                     " provide the .asy via the symbol search path to confirm");
+                                     " not found (.asy missing): assuming the opamp2 pin frame (In+, In-, V+, V-, OUT);"
+                                     " provide the .asy next to the schematic to confirm");
                 std::uint32_t index = 0;
                 for (const SymbolPinDef& pd : def->pins) {
                     SpicePin p;
@@ -752,7 +836,9 @@ private:
     std::vector<RawSymbol> symbols_;  // `current` is reset before every push_back
 
     std::map<std::string, std::optional<SymbolDef>> symbol_cache_;
-    std::set<std::string>                           assumed_opamp_geometry_;  ///< lower(symbol) given opamp2 pins
+    std::map<std::string, SymbolDef>                assumed_opamp_geometry_;  ///< lower(symbol) -> opamp2 pins
+    /// Recursive .asy index per root (generic path string), built on first use.
+    std::map<std::string, std::map<std::string, std::vector<std::filesystem::path>>> asy_index_;
     std::vector<WorkComponent>                      work_;
     std::map<SchPoint, std::uint32_t>               nodes_;
     DisjointSet                                     dsu_;
@@ -763,6 +849,43 @@ private:
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+std::vector<std::filesystem::path> ltspice_library_symbol_dirs() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> cands;
+    // Environment variables as UTF-16 on Windows: a non-ASCII user name
+    // ("C:\Users\Γιώργος") would not survive the ANSI getenv().
+    const auto env = [](const char* name) -> std::optional<fs::path> {
+#ifdef _WIN32
+        std::wstring w(name, name + std::char_traits<char>::length(name));
+        if (const wchar_t* v = _wgetenv(w.c_str()); v != nullptr && *v != L'\0') return fs::path{v};
+#else
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0') return fs::path{v};
+#endif
+        return std::nullopt;
+    };
+    if (auto la = env("LOCALAPPDATA")) cands.push_back(*la / "LTspice" / "lib" / "sym");
+    if (auto up = env("USERPROFILE")) cands.push_back(*up / "Documents" / "LTspiceXVII" / "lib" / "sym");
+    cands.emplace_back("C:/Program Files/LTC/LTspiceXVII/lib/sym");
+    cands.emplace_back("C:/Program Files/ADI/LTspice/lib/sym");
+    std::vector<fs::path> out;
+    for (const fs::path& p : cands) {
+        std::error_code ec;
+        if (fs::is_directory(p, ec)) out.push_back(p);
+    }
+    return out;
+}
+
+bool looks_like_opamp_part(std::string_view text) noexcept {
+    const std::string_view base = trim(symbol_basename(text));
+    if (base.empty()) return false;
+    std::string l{base};
+    for (char& c : l) c = ascii_lower(c);
+    if (l.find("opamp") != std::string::npos) return true;
+    static constexpr std::string_view kPrefixes[] = {"tl07",   "tl08",   "tlc227", "lm358", "lm324", "lm741",
+                                                     "ne5532", "ad8",    "lt1",    "mcp6",  "opa"};
+    return std::ranges::any_of(kPrefixes, [&](std::string_view p) { return l.starts_with(p); });
+}
 
 std::optional<Orientation> parse_orientation(std::string_view t) noexcept {
     static constexpr std::pair<std::string_view, Orientation> kTable[] = {
@@ -830,7 +953,9 @@ CircuitGraph parse_asc(std::string_view raw_bytes, const AscParseOptions& option
 CircuitGraph parse_asc_file(const std::filesystem::path& path, AscParseOptions options) {
     const auto bytes = read_file_bytes(path);
     if (!bytes) throw AscError("cannot read LTspice schematic: " + path.string());
-    if (path.has_parent_path()) options.symbol_search_paths.push_back(path.parent_path());
+    // The schematic's folder tree first: sym/, symbols/, vendor sub-folders.
+    if (path.has_parent_path())
+        options.recursive_symbol_roots.insert(options.recursive_symbol_roots.begin(), path.parent_path());
     return parse_asc(*bytes, options);
 }
 

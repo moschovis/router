@@ -251,7 +251,7 @@ void test_conversion() {
         const Board b = BoardBridge::to_board(placed, rules);
 
         CHECK((b.outline() == pcb::Box{{0, 0}, {placed.width_nm, placed.height_nm}}));
-        CHECK(b.rules() == rules.to_board_rules(100'000));
+        CHECK(b.rules() == rules.to_board_rules(pcb::router::kDefaultRoutingGridStepNm));
         CHECK(b.layer_count() == 2);
         CHECK(b.layer(LayerId{0}).name == "F.Cu" && b.layer(LayerId{0}).preferred == pcb::Direction::Horizontal);
         CHECK(b.layer(LayerId{1}).name == "B.Cu" && b.layer(LayerId{1}).preferred == pcb::Direction::Vertical);

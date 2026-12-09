@@ -15,12 +15,15 @@
 //     the lower-left corner, [0, W] × [0, H]) becomes the Board outline
 //     Box{(0, 0), (W, H)} unchanged; pad centres are copied verbatim from
 //     PlacedComponent::absolute_pad_positions().
-//   * The router then rasterises onto its own grid (default step 0.1 mm,
-//     origin at the outline's lower-left corner). 2.54 mm is not a multiple
-//     of 0.1 mm, so pad centres can fall between router nodes; the grid
-//     builder's access node is the nearest node (≤ 0.05 mm away, always on
-//     the pad's copper). A step of 0.127 mm (2.54 mm / 20) would put every
-//     pad exactly on a node — RoutingConfig::grid_step_nm allows it.
+//   * The router then rasterises onto its own grid, origin at the outline's
+//     lower-left corner, default step 0.127 mm (Phase 6B; 0.1 mm before).
+//     0.127 mm = 2.54 mm / 20 = 1.27 mm / 10, so every THT pad and every
+//     SOIC land along its pin row sits EXACTLY on a node, and so does the
+//     midpoint between two neighbours (1.27 / 2 = 0.635 mm = 5 steps): the
+//     one track that fits between two lands runs on a node line. The SOIC
+//     row span (5.40 mm = 42.52 steps) is off-grid; there the access node
+//     (the nearest node) is ≤ 0.0635 mm from the centre, well inside the
+//     1.55 mm long land.
 //
 // Element mapping
 //   * Layers: 1 -> "B.Cu" (single-sided THT: copper on the solder side, no
@@ -33,6 +36,18 @@
 //     pad's net. Unconnected pads get no net: the grid builder turns them
 //     into obstacles. Non-plated holes become netless obstacles of the drill
 //     size.
+//   * SMD pads (Phase 6B): a Box land of the rotated width × height (90°
+//     swaps them), drill 0, on ONE layer — F.Cu (layer 0) on a 2-layer
+//     board, B.Cu (layer 0, the only copper) on a 1-layer board. The grid
+//     builder then marks core + clearance only on that layer, so tracks on
+//     the other layer pass under the part, and a layer change on the land is
+//     a real via (route.cpp's through_pin_hop needs Pin on BOTH layers).
+//     Access: the land's nearest node gets the pad's net and loses Obstacle.
+//     It never lies in a neighbour's clearance zone: with lands 1.27 mm
+//     apart and 0.30 mm half-height, a neighbour's zone reaches 0.30 +
+//     clearance + ⌈w/2⌉ = 0.625 mm (FabHouse) or 1.10 mm (LabDIY) from its
+//     centre, short of 1.27 − 0.0635 mm, so opening the access node never
+//     clears foreign clearance.
 //   * Nets: one pcb::Net per distinct connected spice net, named from
 //     PlacedBoard::net_names, in order of first appearance (deterministic).
 //   * Keepouts (M3 corner + user circles): netless, non-plated round "pads"
@@ -61,8 +76,8 @@
 
 namespace pcb::router {
 
-/// Default router grid step: 0.1 mm.
-inline constexpr std::int64_t kDefaultRoutingGridStepNm = 100'000;
+/// Default router grid step: 0.127 mm = 0.1" / 20 (divides 2.54 and 1.27 mm).
+inline constexpr std::int64_t kDefaultRoutingGridStepNm = 127'000;
 
 /// @brief Router settings for BoardBridge::route().
 struct RoutingConfig {

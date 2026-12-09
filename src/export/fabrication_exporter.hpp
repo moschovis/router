@@ -18,6 +18,7 @@
 //   * F_Cu.gbr — 2-layer boards only: every plated pad (THT pads have
 //     copper on both sides), every F.Cu track and every via ring.
 //   * drill.drl — every hole: component leads, jumper holes, vias, M3 holes.
+//     SMD lands (drill == 0) produce no drill hit.
 //     Tools are keyed by diameter, so a via drill equal to the lead drill
 //     (LabDIY: both 0.80 mm) shares T01; FabHouse vias (0.40 mm) get their
 //     own tool (T03C0.400).
@@ -34,7 +35,12 @@
 // Geometry decisions (all in integer nm, board frame, y up)
 //   * Round pads are flashed at the diameter the router cleared
 //     (effective_pad_diameter: LabDIY grows pads to min_pad_diameter).
-//   * Pin-1 / polarity pads (PadDef::is_pin1_square) get a SQUARE aperture
+//   * SMD lands (Phase 6B) are flashed with a rectangular aperture
+//     %ADDnnR,<w>X<h>*% of the land's size (w and h swapped for a part
+//     rotated by 90°), ONLY on their mount layer: F_Cu.gbr on a 2-layer
+//     board, B_Cu.gbr on a 1-layer board — never on both, since they have
+//     no hole connecting the sides.
+//   * Pin-1 / polarity pads (PadDef::is_pin1_square) of THT parts get a SQUARE aperture
 //     inscribed in that disk: side = ⌊d/√2⌋. Its corners touch the circle,
 //     so the copper never leaves the disk every clearance was computed
 //     for. Trade-off: a smaller pad (1.272 mm for a 1.8 mm land, annular

@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -120,11 +121,48 @@ private:
     std::vector<std::uint8_t>  rank_;
 };
 
-/// One copper (or obstacle) feature: a capsule around the axis [a, b].
+/// Distance from segment [a, b] to the closed box (0 if the segment enters
+/// it), plus the closest point on the segment. O(1): inside test, then the
+/// four edges through closest_segments().
+[[nodiscard]] double box_segment(const Box& box, Point a, Point b, Point& on_seg) noexcept {
+    for (const Point p : {a, b})
+        if (box.contains(p)) {
+            on_seg = p;
+            return 0.0;
+        }
+    const Point c[4] = {box.min, {box.max.x, box.min.y}, box.max, {box.min.x, box.max.y}};
+    double best = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < 4; ++k) {
+        Point loc{};
+        const double d = closest_segments(a, b, c[k], c[(k + 1) % 4], loc);
+        if (d < best) {
+            best = d;
+            on_seg = loc;
+        }
+    }
+    return best;  // 0 when the segment crosses an edge
+}
+
+/// Gap between two closed boxes: Euclidean distance if apart, otherwise
+/// minus the smaller overlap depth (a short's "overlap"). Location: centre of
+/// the gap / overlap region. O(1).
+[[nodiscard]] double box_box(const Box& p, const Box& q, Point& loc) noexcept {
+    const Wide dx = std::max(Wide{p.min.x} - q.max.x, Wide{q.min.x} - p.max.x);  // > 0: apart along x
+    const Wide dy = std::max(Wide{p.min.y} - q.max.y, Wide{q.min.y} - p.max.y);
+    loc = {(std::max(p.min.x, q.min.x) + std::min(p.max.x, q.max.x)) / 2,
+           (std::max(p.min.y, q.min.y) + std::min(p.max.y, q.max.y)) / 2};
+    if (dx <= 0 && dy <= 0) return static_cast<double>(std::max(dx, dy));  // overlap (≤ 0)
+    return std::hypot(static_cast<double>(std::max<Wide>(dx, 0)), static_cast<double>(std::max<Wide>(dy, 0)));
+}
+
+/// One copper (or obstacle) feature: a capsule around the axis [a, b], or an
+/// axis-aligned rectangle (SMD land; then r == 0 and a == b == its centre).
 struct Feature {
     enum class Type : std::uint8_t { Track, Via, Pad, JumperPad, Obstacle } type = Type::Track;
     Point       a{}, b{};       ///< axis (a == b for disks), nm
     Coord       r = 0;          ///< copper radius around the axis, nm
+    bool        is_rect = false;  ///< true: the copper is `rect`, not a capsule
+    Box         rect{};           ///< SMD land (board frame, nm) when is_rect
     LayerMask   layers{};       ///< copper layers the feature occupies
     int         net = -1;       ///< index into net_names, −1 = netless
     std::size_t owner = 0;      ///< polyline id for tracks (deduplication), else own index
@@ -133,6 +171,17 @@ struct Feature {
 
     [[nodiscard]] bool conductive() const noexcept { return type != Type::Obstacle; }
 };
+
+/// Gap between the copper of two features (≤ 0: touching / overlapping) and
+/// the location on A's side. Dispatches capsule/capsule, rect/capsule and
+/// rect/rect. O(1).
+[[nodiscard]] double feature_gap(const Feature& A, const Feature& B, Point& loc) noexcept {
+    if (A.is_rect && B.is_rect) return box_box(A.rect, B.rect, loc);
+    if (A.is_rect) return box_segment(A.rect, B.a, B.b, loc) - static_cast<double>(B.r);
+    if (B.is_rect) return box_segment(B.rect, A.a, A.b, loc) - static_cast<double>(A.r);
+    const double axis = closest_segments(A.a, A.b, B.a, B.b, loc);
+    return axis - static_cast<double>(A.r) - static_cast<double>(B.r);
+}
 
 /// Pin of a component pad (connectivity check), parallel to a pad feature.
 struct PinRef {
@@ -164,8 +213,10 @@ std::vector<std::string> DrcReport::summary_lines(std::size_t max_details) const
     }
     out.push_back("DRC FAILED: " + std::to_string(violations.size()) + " violation(s) (" +
                   std::to_string(short_count()) + " short(s)), " + std::to_string(unconnected_pins.size()) +
-                  " unconnected pin(s); " + std::to_string(connected_net_count) + "/" + std::to_string(net_count) +
-                  " nets fully connected");
+                  " unconnected pin(s), " + std::to_string(floating_ics.size()) + " floating IC(s); " +
+                  std::to_string(connected_net_count) + "/" + std::to_string(net_count) + " nets fully connected");
+    // Floating ICs first: they are always listed (a whole part, not a detail).
+    for (const FloatingIc& f : floating_ics) out.push_back(f.message);
     std::size_t n = 0;
     for (const UnconnectedPin& u : unconnected_pins) {
         if (n++ >= max_details) break;
@@ -216,14 +267,18 @@ DrcReport DrcChecker::verify(const placer::PlacedBoard& placed, const footprint:
     const Board board = BoardBridge::to_board(placed, rules, layer_count);
     for (const Pad& p : board.pads()) {
         Feature x;
-        const Disk* d = std::get_if<Disk>(&p.shape);
-        const Box bb = p.bbox();
         x.a = x.b = p.position;
-        // Rectangular lands (none today): the circumscribed disk, a superset.
-        x.r = d != nullptr ? d->radius
-                           : static_cast<Coord>(std::ceil(std::hypot(static_cast<double>(bb.width()),
-                                                                     static_cast<double>(bb.height())) / 2.0));
-        x.layers = all;
+        if (const Disk* d = std::get_if<Disk>(&p.shape)) {
+            x.r = d->radius;
+        } else {
+            // Rectangular SMD land: checked as the exact rectangle.
+            x.is_rect = true;
+            x.rect = p.bbox();
+        }
+        // THT pads and keepouts span every layer; an SMD land only its mount
+        // layer (to_board's mask), so it never bridges layers.
+        for (std::uint32_t l = 0; l < static_cast<std::uint32_t>(layer_count); ++l)
+            if (p.on_layer(LayerId::from_index(l))) x.layers.set(LayerId::from_index(l));
         if (!p.plated || !p.net.valid()) {
             // Netless copper (an unconnected pin) is still copper: keep it
             // as a conductor with no net; NPTH / keepouts are obstacles.
@@ -310,8 +365,8 @@ DrcReport DrcChecker::verify(const placer::PlacedBoard& placed, const footprint:
 
     for (std::size_t i = 0; i < f.size(); ++i) {
         f[i].owner = f[i].owner != 0 ? f[i].owner : polyline_id + 1 + i;  // unique id for non-tracks
-        f[i].min_x = std::min(f[i].a.x, f[i].b.x) - f[i].r;
-        f[i].max_x = std::max(f[i].a.x, f[i].b.x) + f[i].r;
+        f[i].min_x = f[i].is_rect ? f[i].rect.min.x : std::min(f[i].a.x, f[i].b.x) - f[i].r;
+        f[i].max_x = f[i].is_rect ? f[i].rect.max.x : std::max(f[i].a.x, f[i].b.x) + f[i].r;
     }
 
     DrcReport rep;
@@ -349,8 +404,7 @@ DrcReport DrcChecker::verify(const placer::PlacedBoard& placed, const footprint:
             }
             ++rep.pair_count;
             Point loc{};
-            const double axis = closest_segments(A.a, A.b, B.a, B.b, loc);
-            const double gap = axis - static_cast<double>(A.r) - static_cast<double>(B.r);
+            const double gap = feature_gap(A, B, loc);
             const bool touching = gap <= 0.0;
             if (touching && A.conductive() && B.conductive()) dsu.unite(order[oi], order[oj]);
             if (same_net) continue;
@@ -470,6 +524,31 @@ DrcReport DrcChecker::verify(const placer::PlacedBoard& placed, const footprint:
     std::ranges::sort(rep.unconnected_pins, [](const UnconnectedPin& a, const UnconnectedPin& b) {
         return std::tie(a.net, a.ref, a.pin) < std::tie(b.net, b.ref, b.pin);
     });
+
+    // -- 4. Floating ICs: copper pads, none on a net -------------------------------
+    // The pin check above only sees pads WITH a net, so an IC whose symbol
+    // had no pins (missing .asy) would otherwise pass as "nothing to connect".
+    for (const placer::PlacedComponent& c : placed.components) {
+        const footprint::MappedComponent& m = c.component;
+        const char f0 = m.ref.empty() ? '\0' : static_cast<char>(m.ref.front() | 0x20);  // ASCII lower-case
+        if (m.category != spice::ComponentCategory::IC && f0 != 'u' && f0 != 'x') continue;
+        const footprint::FootprintDef& fp = c.footprint();
+        std::size_t copper = 0, connected = 0;
+        for (const footprint::PadDef& pd : fp.pads) {
+            if (!pd.plated) continue;
+            ++copper;
+            if (m.net_of_pad(pd.pin).valid()) ++connected;
+        }
+        if (copper < 2 || connected > 0) continue;
+        FloatingIc fi;
+        fi.ref = m.ref;
+        fi.footprint_id = fp.id;
+        fi.pad_count = copper;
+        fi.position = c.origin;
+        fi.message = "IC " + m.ref + " has 0 mapped pins (symbol .asy missing or unmapped): " +
+                     std::to_string(copper) + " pads of " + fp.id + " carry no net";
+        rep.floating_ics.push_back(std::move(fi));
+    }
     return rep;
 }
 

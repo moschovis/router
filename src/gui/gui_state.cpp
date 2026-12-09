@@ -109,8 +109,23 @@ placer::PlacerConfig placer_config_for(const PipelineSettings& s) {
 
 Board two_layer_pour_board(const placer::PlacedBoard& placed, const footprint::DesignRules& rules,
                            const std::vector<router::RoutePath>& paths, std::vector<router::RoutePath>& bottom_tracks) {
-    Board b = router::BoardBridge::to_board(placed, rules, 1);
+    // Project the real 2-layer board onto its B.Cu side (layer 1 -> 0): THT
+    // pads and keepouts span both layers and are kept, F.Cu SMD lands are
+    // dropped. (to_board(placed, rules, 1) would put the SMD lands on B.Cu,
+    // where the pour would wrongly cut around them and give GND lands
+    // thermal reliefs that do not exist.)
+    const Board full = router::BoardBridge::to_board(placed, rules, 2);
+    Board b{full.outline(), full.rules()};
+    b.add_layer("B.Cu", Direction::Any);
+    for (const Net& n : full.nets()) b.add_net(n.name());  // same order: NetIds stay valid
     const LayerMask copper = LayerMask::first_n(1);
+    const LayerId bottom = LayerId::from_index(1);
+    for (const Pad& fp : full.pads()) {
+        if (!fp.on_layer(bottom)) continue;
+        Pad pad = fp;
+        pad.layers = copper;
+        b.add_pad(std::move(pad));
+    }
     bottom_tracks.clear();
     std::size_t n = 0;
     for (const router::RoutePath& p : paths) {
@@ -153,11 +168,15 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
 
         // 1. Mapping with the confirmed overrides (the gate is re-checked:
         //    a snapshot may come from anywhere).
-        r.mapped_design = footprint::ComponentMapper{}.map(in.circuit, in.overrides);
+        r.mapped_design = footprint::ComponentMapper{}.map(in.circuit, in.overrides, s.rule_preset);
         if (r.mapped_design.has_unconfirmed_components())
             throw std::runtime_error("unconfirmed components: " + join(r.mapped_design.unconfirmed_refs()));
         log("Mapped " + std::to_string(r.mapped_design.components.size()) + " components (" +
             std::to_string(in.overrides.size()) + " overrides)");
+        // SMD + LabDIY (and any other preset-dependent mapper warning) is
+        // surfaced here, where the preset of THIS run is known.
+        for (const footprint::MapWarning& w : r.mapped_design.warnings)
+            if (w.message.find("SMD footprint") != std::string::npos) log("WARNING: " + w.ref + ": " + w.message);
 
         // 2. Placement.
         r.placed_board = placer::AutoPlacer::place(r.mapped_design, rules, placer_config_for(s));
@@ -402,7 +421,7 @@ bool GuiState::load_schematic(const std::string& path) {
 }
 
 void GuiState::remap() {
-    mapped_design = footprint::ComponentMapper{}.map(circuit, overrides);
+    mapped_design = footprint::ComponentMapper{}.map(circuit, overrides, rule_preset);
     pipeline_executed = false;  // the results no longer describe this design
     deadlock_pending = false;
     refresh_suggested_size();

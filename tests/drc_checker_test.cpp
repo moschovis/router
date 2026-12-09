@@ -452,11 +452,19 @@ std::string single_opamp_asc(const char* symbol, const OrientCase& o) {
     return s;
 }
 
+/// Hermetic parse: the installed LTspice library (Phase 6B discovery) would
+/// otherwise supply the real LT1001.asy and hide the opamp2 fallback.
+const pcb::spice::AscParseOptions kNoSystemLibs = [] {
+    pcb::spice::AscParseOptions o;
+    o.search_ltspice_libraries = false;
+    return o;
+}();
+
 void test_opamp_orientations() {
     std::printf("[4a] opamp2 pin snapping in 8 orientations\n");
     for (const char* symbol : {"Opamps\\opamp2", "Opamps\\LT1001"}) {
         for (const OrientCase& o : kOrient) {
-            const auto g = pcb::spice::parse_asc(single_opamp_asc(symbol, o));
+            const auto g = pcb::spice::parse_asc(single_opamp_asc(symbol, o), kNoSystemLibs);
             const auto* c = g.find_component("U1");
             CHECK(c != nullptr && c->pins.size() == 5);
             if (c == nullptr || c->pins.size() != 5) continue;
@@ -487,7 +495,7 @@ void test_opamp_orientations() {
         }
     }
     // The named symbol's geometry is an assumption: it must say so.
-    const auto g = pcb::spice::parse_asc(single_opamp_asc("Opamps\\LT1001", kOrient[0]));
+    const auto g = pcb::spice::parse_asc(single_opamp_asc("Opamps\\LT1001", kOrient[0]), kNoSystemLibs);
     const bool warned = std::ranges::any_of(g.warnings, [](const auto& w) {
         return w.message.find("assuming the opamp2 pin frame") != std::string::npos;
     });

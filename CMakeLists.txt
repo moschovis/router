@@ -238,6 +238,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(fabrication_export_test tests/fabrication_export_test.cpp router_core LABELS integration)
   pcb_add_test(kicad_export_test   tests/kicad_export_test.cpp       router_core  LABELS integration)
   pcb_add_test(drc_checker_test    tests/drc_checker_test.cpp        router_core  LABELS integration)
+  pcb_add_test(smd_opamp_test      tests/smd_opamp_test.cpp          router_core  LABELS integration)
   pcb_add_test(gui_logic_test      tests/gui_logic_test.cpp          gui_core     LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 

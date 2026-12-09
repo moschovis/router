@@ -28,6 +28,11 @@ using Clock = std::chrono::steady_clock;
 /// @brief ⌈d/2⌉: a radius that never under-states the copper.
 [[nodiscard]] constexpr Coord half_up(Coord d) noexcept { return (d + 1) / 2; }
 
+/// @return true if the part's placement turns its lands by 90° (x <-> y).
+[[nodiscard]] bool placed_swaps_axes(const placer::PlacedComponent& c) noexcept {
+    return footprint::swaps_axes(placer::to_footprint_rotation(c.rotation));
+}
+
 /// @brief Layer names/directions: 1 -> B.Cu; n -> F.Cu, In1.Cu.., B.Cu.
 void add_layers(Board& b, int n) {
     if (n == 1) {
@@ -114,9 +119,14 @@ Board BoardBridge::to_board(const placer::PlacedBoard& placed, const footprint::
         return it->second;
     };
 
+    // SMD mount layer: index 0 in both stacks — F.Cu of a 2-layer board,
+    // B.Cu (the only copper) of a 1-layer board; see add_layers().
+    const LayerMask smd_layer = LayerMask::single(LayerId::from_index(0));
+
     for (const placer::PlacedComponent& c : placed.components) {
         const footprint::FootprintDef& fp = c.footprint();
         const std::vector<Point> pos = c.absolute_pad_positions();
+        const bool swap_wh = placed_swaps_axes(c);
         for (std::size_t i = 0; i < fp.pads.size(); ++i) {
             const footprint::PadDef& pd = fp.pads[i];
             Pad pad;
@@ -124,7 +134,17 @@ Board BoardBridge::to_board(const placer::PlacedBoard& placed, const footprint::
             pad.position = pos[i];  // verbatim: no rounding between placer and router
             pad.layers = all;
             pad.drill = pd.drill;
-            if (pd.plated) {
+            if (pd.is_smd()) {
+                // Rectangular land on one layer, no hole: never inflated by
+                // min_pad_diameter (a THT annular-ring rule).
+                const Coord w = swap_wh ? pd.height_nm : pd.width_nm;
+                const Coord h = swap_wh ? pd.width_nm : pd.height_nm;
+                pad.shape = Box::centered(pos[i], w, h);
+                pad.layers = smd_layer;
+                pad.drill = 0;
+                const spice::NetId sn = c.component.net_of_pad(pd.pin);
+                if (sn.valid()) pad.net = board_net(sn);
+            } else if (pd.plated) {
                 // The copper actually manufactured (pads grow under LabDIY).
                 pad.shape = Disk{pos[i], half_up(footprint::effective_pad_diameter(pd, rules))};
                 const spice::NetId sn = c.component.net_of_pad(pd.pin);

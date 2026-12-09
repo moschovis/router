@@ -6,6 +6,7 @@
 #include "footprint/component_mapper.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -32,6 +33,14 @@ using PinMap = std::map<std::string, std::uint32_t>;
 [[nodiscard]] std::string symbol_base(std::string_view symbol) {
     const std::size_t slash = symbol.find_last_of("\\/");
     return lower(slash == std::string_view::npos ? symbol : symbol.substr(slash + 1));
+}
+
+/// @brief nm -> "0.80" (two decimals, exact for whole 10 µm values).
+[[nodiscard]] std::string format_mm2(Coord nm) {
+    const Coord hundredths = (nm + 5'000) / 10'000;
+    std::string frac = std::to_string(hundredths % 100);
+    if (frac.size() < 2) frac.insert(0, "0");
+    return std::to_string(hundredths / 100) + "." + frac;
 }
 
 /// @brief A suggested footprint plus the complete pin-key -> pad mapping for it.
@@ -114,75 +123,188 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
     return s;
 }
 
-/// @brief Op-amps: LM741/TL071 (single), TL072/LM358 (dual), LM324/TL074 (quad).
-///        For multi-unit parts every unit's V+/V- pin maps to the ONE shared
-///        supply pad, which de-duplicates the supply connections.
-[[nodiscard]] Suggestion opamp(const SpiceComponent& c) {
-    if (!std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
-        return generic_ic(c);
+/// @return true if `s` starts with any of the prefixes (case-insensitive).
+[[nodiscard]] bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> prefixes) {
+    const std::string l = lower(s);
+    return std::ranges::any_of(prefixes, [&](std::string_view p) { return l.starts_with(p); });
+}
 
+/// @brief Op-amps per package, read from the part number in the Value or the
+///        symbol name ("TLC2274", "LM324N", "Opamps\\TL072"). 0 = unknown.
+///        Matched by PREFIX, so suffixes (A, CN, IDR, ...) do not matter and
+///        a value such as "10k" can never match. Why it matters: a single
+///        unit of a QUAD part must still use the quad pinout (unit A on
+///        DIP-14 pads 1/2/3, V+ 4, V- 11), not the single op-amp's 2/3/6.
+[[nodiscard]] std::size_t opamp_package_units(const SpiceComponent& c) {
+    for (const std::string_view text : {std::string_view{c.value}, std::string_view{c.symbol}}) {
+        const std::size_t slash = text.find_last_of("\\/");  // "Opamps\TL072" -> "TL072"
+        const std::string_view base = slash == std::string_view::npos ? text : text.substr(slash + 1);
+        if (starts_with_any(base, {"tlc2274", "tlc274", "tlc2264", "lm324", "lm2902", "lmv324", "tl074", "tl084",
+                                   "tl064", "mcp6004", "mcp6024"}))
+            return 4;
+        if (starts_with_any(base, {"tlc2272", "tlc272", "tlc2262", "lm358", "lm2904", "lmv358", "tl072", "tl082",
+                                   "tl062", "ne5532", "mcp6002", "mcp6022", "lm4558", "rc4558"}))
+            return 2;
+    }
+    return 0;
+}
+
+/// @brief Op-amp pin map for a package with `package_pins` pads (8 or 14).
+///
+/// Pinouts (identical for DIP and SOIC — both number pads counter-clockwise):
+///   single, 8 pins : 2 In-, 3 In+, 4 V-, 6 OUT, 7 V+ (1/5 offset null, 8 NC)
+///   dual,   8 pins : A 1 OUT 2 In- 3 In+, B 5 In+ 6 In- 7 OUT, 4 V-, 8 V+
+///   quad,  14 pins : A 1/2/3, B 7/6/5, C 8 OUT 9 In- 10 In+, D 14/13/12
+///                    (OUT/In-/In+), 4 V+, 11 V-
+/// Every unit's V+/V- maps to the ONE shared supply pad (de-duplication).
+/// Units are placed by their LETTER (A → first op-amp, B → second, ...),
+/// so a schematic that only draws U1A and U1C still lands on the right pads.
+/// @param units_hint Op-amps per package from the part number (0 = unknown).
+/// @return The map, or nullopt (plus a reason in `why`) if the units do not fit.
+[[nodiscard]] std::optional<PinMap> opamp_pin_map(const SpiceComponent& c, std::size_t package_pins,
+                                                  std::size_t units_hint, std::string& why) {
     std::vector<std::string> units;  // in pin order (Phase 1 sorts them A, B, ...)
     for (const SpicePin& p : c.pins)
         if (std::ranges::find(units, p.unit) == units.end()) units.push_back(p.unit);
+    const auto unit_index = [&](const std::string& u) -> std::size_t {
+        if (u.size() == 1 && spice::ascii_lower(u[0]) >= 'a' && spice::ascii_lower(u[0]) <= 'z')
+            return static_cast<std::size_t>(spice::ascii_lower(u[0]) - 'a');
+        return static_cast<std::size_t>(std::ranges::find(units, u) - units.begin());  // "" or odd names: order
+    };
+    std::size_t needed = 0;  // highest unit slot used + 1
+    for (const std::string& u : units) needed = std::max(needed, unit_index(u) + 1);
 
-    Suggestion s;
-    if (units.size() == 1 && units.front().empty()) {
-        // Industry-standard single op-amp DIP-8 (LM741, TL071, NE5534, OP07):
-        // 1 offset null, 2 In-, 3 In+, 4 V-, 5 offset null, 6 OUT, 7 V+, 8 NC.
-        // Bound by ROLE, never by SPICE order (In+, In-, V+, V-, OUT would
-        // otherwise land on pads 1..5 and swap the inputs with the nulls).
-        s.footprint_id = "DIP-8";
-        for (const SpicePin& p : c.pins) {
-            std::uint32_t pad = 0;
-            switch (opamp_role(p.name)) {
+    // Package capacity: a single op-amp only if nothing says otherwise.
+    const bool single = package_pins == 8 && units_hint <= 1 && units.size() == 1 && needed == 1;
+    struct Side { std::uint32_t out, inm, inp; };
+    std::vector<Side> sides;
+    std::uint32_t vplus = 0, vminus = 0;
+    if (package_pins == 8 && !single) {
+        sides = {{1, 2, 3}, {7, 6, 5}};
+        vplus = 8;
+        vminus = 4;
+    } else if (package_pins == 14) {
+        sides = {{1, 2, 3}, {7, 6, 5}, {8, 9, 10}, {14, 13, 12}};
+        vplus = 4;
+        vminus = 11;
+    } else if (!single) {
+        why = "no op-amp pinout for a " + std::to_string(package_pins) + "-pin package";
+        return std::nullopt;
+    }
+    if (!single && needed > sides.size()) {
+        why = std::to_string(needed) + " op-amp unit(s) do not fit a " + std::to_string(package_pins) +
+              "-pin package (" + std::to_string(sides.size()) + " op-amps)";
+        return std::nullopt;
+    }
+
+    PinMap m;
+    for (const SpicePin& p : c.pins) {
+        std::uint32_t pad = 0;
+        const OpampRole role = opamp_role(p.name);
+        if (single) {
+            // Industry-standard single op-amp (LM741, TL071, NE5534, OP07).
+            // Bound by ROLE, never by SPICE order (In+, In-, V+, V-, OUT would
+            // otherwise land on pads 1..5 and swap the inputs with the nulls).
+            switch (role) {
                 case OpampRole::InMinus: pad = 2; break;
                 case OpampRole::InPlus: pad = 3; break;
                 case OpampRole::VMinus: pad = 4; break;
                 case OpampRole::Out: pad = 6; break;
                 case OpampRole::VPlus: pad = 7; break;
-                case OpampRole::None: break;  // excluded by the all_of() check above
+                case OpampRole::None: break;
             }
-            s.pin_map.emplace(p.name, pad);
+        } else {
+            const Side& sd = sides[unit_index(p.unit)];
+            switch (role) {
+                case OpampRole::Out: pad = sd.out; break;
+                case OpampRole::InMinus: pad = sd.inm; break;
+                case OpampRole::InPlus: pad = sd.inp; break;
+                case OpampRole::VPlus: pad = vplus; break;
+                case OpampRole::VMinus: pad = vminus; break;
+                case OpampRole::None: break;
+            }
         }
+        if (pad == 0) {
+            why = "pin '" + pin_key(p) + "' is not an op-amp pin";
+            return std::nullopt;
+        }
+        m.emplace(pin_key(p), pad);  // shared V+/V- of all units land on one pad
+    }
+    return m;
+}
+
+/// @brief Op-amps: LM741/TL071 (single), TL072/LM358 (dual), LM324/TL074/
+///        TLC2274 (quad). The package is DIP-8 unless the part number or
+///        the unit count asks for four op-amps, then DIP-14 (SOIC-8 /
+///        SOIC-14 are offered through the review dropdown, same pinouts).
+[[nodiscard]] Suggestion opamp(const SpiceComponent& c) {
+    if (!std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
+        return generic_ic(c);
+
+    std::set<std::string> units;
+    for (const SpicePin& p : c.pins) units.insert(p.unit);
+    const std::size_t hint = opamp_package_units(c);
+    const bool quad = hint == 4 || units.size() > 2 ||
+                      std::ranges::any_of(units, [](const std::string& u) {
+                          return u.size() == 1 && (spice::ascii_lower(u[0]) == 'c' || spice::ascii_lower(u[0]) == 'd');
+                      });
+    Suggestion s;
+    std::string why;
+    std::optional<PinMap> m = opamp_pin_map(c, quad ? 14 : 8, hint, why);
+    if (!m) {
+        Suggestion g = generic_ic(c);
+        g.notes.insert(g.notes.begin(), "op-amp " + c.ref + ": " + why);
+        return g;
+    }
+    s.footprint_id = quad ? "DIP-14" : "DIP-8";
+    s.pin_map = std::move(*m);
+    if (units.size() == 1 && units.begin()->empty()) {
         const auto has_role = [&](OpampRole r) {
             return std::ranges::any_of(c.pins, [&](const SpicePin& p) { return opamp_role(p.name) == r; });
         };
         if (!has_role(OpampRole::VPlus) || !has_role(OpampRole::VMinus))
-            s.notes.push_back("op-amp symbol '" + c.symbol +
-                              "' has no supply pins: DIP-8 pads 4 (V-) and 7 (V+) stay unconnected");
-        return s;
+            s.notes.push_back("op-amp symbol '" + c.symbol + "' has no supply pins: the " + s.footprint_id +
+                              " supply pads stay unconnected");
     }
-
-    struct Side { std::uint32_t out, inm, inp; };
-    std::vector<Side> sides;
-    std::uint32_t vplus = 0, vminus = 0;
-    if (units.size() == 2) {
-        s.footprint_id = "DIP-8";
-        sides = {{1, 2, 3}, {7, 6, 5}};
-        vplus = 8;
-        vminus = 4;
-    } else if (units.size() == 4) {
-        s.footprint_id = "DIP-14";
-        sides = {{1, 2, 3}, {7, 6, 5}, {8, 9, 10}, {14, 13, 12}};
-        vplus = 4;
-        vminus = 11;
-    } else {
-        return generic_ic(c);
-    }
-    for (const SpicePin& p : c.pins) {
-        const auto u = static_cast<std::size_t>(std::ranges::find(units, p.unit) - units.begin());
-        std::uint32_t pad = 0;
-        switch (opamp_role(p.name)) {
-            case OpampRole::Out: pad = sides[u].out; break;
-            case OpampRole::InMinus: pad = sides[u].inm; break;
-            case OpampRole::InPlus: pad = sides[u].inp; break;
-            case OpampRole::VPlus: pad = vplus; break;
-            case OpampRole::VMinus:
-            case OpampRole::None: pad = vminus; break;  // None excluded by the all_of() check above
-        }
-        s.pin_map.emplace(pin_key(p), pad);  // shared V+/V- of all units land on one pad
-    }
+    if (hint > 1 && units.size() < hint)
+        s.notes.push_back(std::to_string(hint) + "-op-amp package '" + c.value + "': " + std::to_string(units.size()) +
+                          " unit(s) drawn, the unused op-amp pads stay unconnected");
     return s;
+}
+
+/// @return true if the component is bound as an op-amp (all pins are op-amp
+///         roles with inputs and output present, or a consolidated multi-unit
+///         part whose pins are all op-amp roles).
+[[nodiscard]] bool is_opamp_component(const SpiceComponent& c) {
+    const std::string base = symbol_base(c.symbol);
+    if (base == "opamp" || base == "opamp2" || base == "universalopamp2") return true;
+    if (!c.unit_refs.empty() && !c.pins.empty() &&
+        std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
+        return true;
+    return looks_like_opamp(c);
+}
+
+/// @return Pad count of the op-amp packages DIP-8 / SOIC-8 (8) and
+///         DIP-14 / SOIC-14 (14), 0 for any other footprint.
+[[nodiscard]] std::size_t opamp_package_pins(std::string_view footprint_id) {
+    const std::string l = lower(footprint_id);
+    if (l == "dip-8" || l == "soic-8") return 8;
+    if (l == "dip-14" || l == "soic-14") return 14;
+    return 0;
+}
+
+/// @return true for "U..." / "X..." designators or the IC category: parts
+///         that are useless (and dangerous: a powered but floating IC) with
+///         zero connected pins.
+[[nodiscard]] bool is_ic_like(const SpiceComponent& c) {
+    if (c.category == ComponentCategory::IC) return true;
+    const char f = c.ref.empty() ? '\0' : spice::ascii_lower(c.ref.front());
+    return f == 'u' || f == 'x';
+}
+
+/// @return true if any pad of the footprint is surface-mount.
+[[nodiscard]] bool has_smd_pads(const FootprintDef& f) {
+    return std::ranges::any_of(f.pads, [](const PadDef& p) { return p.is_smd(); });
 }
 
 /// @brief Default footprint + pin map for a component (no overrides applied).
@@ -213,13 +335,11 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
         return set("PinHeader_1x02_P2.54mm", by_name({{"+", 1}, {"-", 2}}));
     if (base == "npn" || base == "pnp") return set("TO-92_Inline_P2.54mm", by_name({{"E", 1}, {"B", 2}, {"C", 3}}));
     if (base == "nmos" || base == "pmos") return set("TO-92_Inline_P2.54mm", by_name({{"S", 1}, {"G", 2}, {"D", 3}}));
-    if (base == "opamp" || base == "opamp2" || base == "universalopamp2") return opamp(c);
-    if (!c.unit_refs.empty() && std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
-        return opamp(c);
-    // Named op-amp symbols (Opamps\LT1001, a vendor .asy, ...): a single
-    // unit whose pins are exactly the op-amp roles. Before Phase 6A these
-    // fell through to generic_ic() and were bound in SPICE order.
-    if (looks_like_opamp(c)) return opamp(c);
+    // Stock op-amp symbols, consolidated multi-unit op-amps, and named op-amp
+    // symbols (Opamps\LT1001, a vendor .asy, ...) whose pins are exactly the
+    // op-amp roles. Before Phase 6A the named ones fell through to
+    // generic_ic() and were bound in SPICE order.
+    if (is_opamp_component(c)) return opamp(c);
 
     // Custom symbols (.asy from the search path): guess from the category.
     const std::size_t n = c.pins.size();
@@ -307,7 +427,8 @@ const MappedComponent* MappedDesign::find(std::string_view ref) const noexcept {
     return it == components.end() ? nullptr : &*it;
 }
 
-MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& overrides) const {
+MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& overrides,
+                                  std::optional<RulePreset> preset) const {
     MappedDesign d;
     d.net_names.reserve(graph.nets.size());
     for (const auto& n : graph.nets) d.net_names.push_back(n.name);
@@ -335,6 +456,19 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
             if (ov->footprint_id) {
                 if (const FootprintDef* f = find_footprint(*ov->footprint_id)) {
                     fp_id = f->id;
+                    if (const std::size_t pins = opamp_package_pins(f->id); pins != 0 && is_opamp_component(c)) {
+                        // Op-amp moved to another package (DIP-8 <-> SOIC-8,
+                        // DIP-14 <-> SOIC-14, or 8 <-> 14 pins): rebind by role
+                        // for THAT package, since a dual's pads 4/8 are V-/V+
+                        // but a quad's pad 4 is V+.
+                        std::string why;
+                        if (auto om = opamp_pin_map(c, pins, opamp_package_units(c), why)) {
+                            pin_map = std::move(*om);
+                        } else {
+                            warn(c.ref, "override " + f->id + ": " + why);
+                            ok = false;
+                        }
+                    }
                     // Nothing suggested (e.g. custom symbol): start from SPICE order.
                     if (pin_map.empty()) pin_map = by_index(c);
                 } else {
@@ -353,9 +487,15 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
             }
         }
 
+        // Zero-pin IC guard: an IC whose symbol geometry was not found (no
+        // .asy, e.g. INA128) has no pins, so nothing could ever connect it.
+        // It must never pass silently — not even with a footprint override.
+        const std::string zero_pin_error =
+            "IC " + c.ref + " has 0 mapped pins (symbol .asy missing or unmapped)";
         const FootprintDef* fp = fp_id.empty() ? nullptr : find_footprint(fp_id);
         if (fp == nullptr) {
             if (ov != nullptr) warn(c.ref, "override does not select a footprint; component stays unresolved");
+            if (is_ic_like(c) && c.pins.empty()) warn(c.ref, zero_pin_error);
             m.confidence = FootprintConfidence::NeedsReview;
             d.components.push_back(std::move(m));
             continue;
@@ -392,6 +532,19 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
         if (c.pins.empty())
             warn(c.ref, "no pins are known for symbol '" + c.symbol + "': the pads of " + fp->id +
                             " are left unconnected");
+        if (is_ic_like(c) && fp->pads.size() >= 2 && m.pin_to_pad.empty()) {
+            warn(c.ref, zero_pin_error);
+            ok = false;  // keeps NeedsReview even under an override: the lock stays closed
+        }
+        // SMD under LabDIY: a 0.80 mm DIY track is wider than a 0.60 mm SOIC
+        // land, and the 0.40 mm clearance leaves no channel between lands
+        // 1.27 mm apart, so etching and soldering will very likely fail.
+        if (preset == RulePreset::LabDIY && has_smd_pads(*fp)) {
+            const DesignRules lab = DesignRules::for_preset(RulePreset::LabDIY);
+            warn(c.ref, "SMD footprint " + fp->id + " with LabDIY rules: " + format_mm2(lab.track_width) +
+                            " mm DIY traces are wider than the " + format_mm2(kSoicPadHNm) +
+                            " mm SOIC pads; FabHouse rules are recommended");
+        }
 
         if (m.is_perimeter_anchored)
             for (const auto& [pad, net] : m.pad_nets) m.pad_labels[pad] = graph.net(net).name;

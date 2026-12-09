@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file footprint_db.cpp
-// @brief Built-in THT footprint definitions, rotation and pad-growth rules.
+// @brief Built-in THT and SMD footprint definitions, rotation and pad-growth
+//        rules.
 //
-// All pad positions are integer multiples of 2.54 mm (or 5.08 mm), written
-// as k * P with P = 2'540'000 nm, so no decimal-to-binary rounding can creep
-// in. Body outlines are approximate courtyards from mm constants.
+// All THT pad positions are integer multiples of 2.54 mm (or 5.08 mm),
+// written as k * P with P = 2'540'000 nm, so no decimal-to-binary rounding
+// can creep in. SOIC lands are written from the exact nm constants in
+// footprint_db.hpp. Body outlines are approximate courtyards from mm
+// constants. Units: integer nm, local frame, y up.
 #include "footprint/footprint_db.hpp"
 
 #include <algorithm>
@@ -128,6 +131,7 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
                         box_mm(-2.46, -1.25, 7.54, 3.15)));
 
     for (const int n : {8, 14, 16}) v.push_back(make_dip(n));
+    for (const int n : {8, 14}) v.push_back(make_soic(n));
     for (int n = 1; n <= kMaxPinHeaderPins; ++n) v.push_back(make_pin_header_1xN(n));
     v.push_back(screw_terminal(2));
     v.push_back(screw_terminal(3));
@@ -146,10 +150,15 @@ const PadDef* FootprintDef::find_pad(std::uint32_t pin) const noexcept {
     return it == pads.end() ? nullptr : &*it;
 }
 
+Box pad_box(const PadDef& p, Point centre) noexcept {
+    if (p.is_smd()) return Box::centered(centre, p.width_nm, p.height_nm);
+    return Disk{centre, ceil_div(p.diameter, 2)}.bbox();  // radius rounded up: covers the copper
+}
+
 Box FootprintDef::pads_bbox() const noexcept {
     if (pads.empty()) return Box{};
-    Box b = Disk{pads.front().pos, ceil_div(pads.front().diameter, 2)}.bbox();
-    for (const PadDef& p : pads) b = b.united(Disk{p.pos, ceil_div(p.diameter, 2)}.bbox());
+    Box b = pad_box(pads.front(), pads.front().pos);
+    for (const PadDef& p : pads) b = b.united(pad_box(p, p.pos));
     return b;
 }
 
@@ -166,7 +175,11 @@ Box FootprintDef::extent() const noexcept {
 
 FootprintDef rotated(const FootprintDef& fp, Rotation90 r) {
     FootprintDef out = fp;
-    for (PadDef& p : out.pads) p.pos = rotate(p.pos, r);
+    for (PadDef& p : out.pads) {
+        p.pos = rotate(p.pos, r);
+        // A 1.55 × 0.60 land turned by 90° is 0.60 × 1.55: swap, never round.
+        if (p.is_smd() && swaps_axes(r)) std::swap(p.width_nm, p.height_nm);
+    }
     out.body = Box::from_corners(rotate(fp.body.min, r), rotate(fp.body.max, r));
     return out;
 }
@@ -223,6 +236,41 @@ FootprintDef make_dip(int n) {
     return f;
 }
 
+FootprintDef make_soic(int n) {
+    if (n != 8 && n != 14) throw std::out_of_range("SOIC: n must be 8 or 14");
+    const int half = n / 2;
+    FootprintDef f;
+    f.id = "SOIC-" + std::to_string(n);
+    // Body length of the JEDEC MS-012 variants: 4.9 mm (AA, 8 pins), 8.7 mm (AB, 14 pins).
+    f.kicad_name = n == 8 ? "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm" : "Package_SO:SOIC-14_3.9x8.7mm_P1.27mm";
+    for (int i = 1; i <= n; ++i) {
+        // Same counter-clockwise numbering as make_dip(): left row downwards
+        // from pad 1, right row upwards, so DIP and SOIC share every pinout.
+        const bool left = i <= half;
+        const Coord x = left ? 0 : kSoicRowSpanNm;
+        const Coord y = left ? -(i - 1) * kSoicPitchNm : -(n - i) * kSoicPitchNm;
+        PadDef p;
+        p.pin = static_cast<std::uint32_t>(i);
+        p.name = std::to_string(i);
+        p.pos = {x, y};
+        p.drill = 0;     // no hole: soldered onto the surface
+        p.diameter = 0;  // not a round land; see pad_size()
+        p.is_pin1_square = i == 1;  // drives the silkscreen pin-1 dot only
+        p.plated = true;
+        p.mount = MountType::SMD;
+        p.width_nm = kSoicPadWNm;
+        p.height_nm = kSoicPadHNm;
+        f.pads.push_back(std::move(p));
+    }
+    // 3.9 mm wide plastic body centred between the rows. Its length (4.9 /
+    // 8.7 mm) exceeds the pin column ((half − 1) · 1.27 = 3.81 / 7.62 mm) by
+    // ≈ 0.54 mm at each end; 0.60 mm is used, a slightly larger courtyard.
+    const Coord cx = kSoicRowSpanNm / 2;
+    const Coord body_half_w = 1'950'000;  // 3.9 mm / 2
+    f.body = Box{{cx - body_half_w, -(half - 1) * kSoicPitchNm - 600'000}, {cx + body_half_w, 600'000}};
+    return f;
+}
+
 const std::vector<FootprintDef>& builtin_footprints() {
     static const std::vector<FootprintDef> lib = make_builtins();
     return lib;
@@ -240,8 +288,10 @@ const FootprintDef* find_footprint(std::string_view id) noexcept {
 
 // Growth cap: two neighbours of diameter D at pitch p leave a gap p − D, which
 // must stay ≥ clearance, so D ≤ p − clearance (2.14 mm for LabDIY at 2.54 mm).
+// SMD lands are returned as is: min_pad_diameter guarantees an annular ring
+// around a hand-drilled hole, which an SMD land does not have.
 Coord effective_pad_diameter(const PadDef& pad, const DesignRules& rules, Coord neighbour_pitch) noexcept {
-    if (!pad.plated) return pad.diameter;
+    if (!pad.plated || pad.is_smd()) return pad.diameter;
     const Coord cap = neighbour_pitch - rules.clearance;  // largest legal diameter between neighbours
     const Coord target = std::min(rules.min_pad_diameter, cap);
     return std::max(pad.diameter, target);

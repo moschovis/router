@@ -27,7 +27,8 @@ namespace {
 /// net-name → KiCad net id table.
 class Emitter {
 public:
-    Emitter(const placer::PlacedBoard& placed, const footprint::DesignRules& rules) : placed_(placed), rules_(rules) {}
+    Emitter(const placer::PlacedBoard& placed, const footprint::DesignRules& rules, int copper_layers)
+        : placed_(placed), rules_(rules), copper_layers_(copper_layers) {}
 
     std::string out;
 
@@ -87,7 +88,8 @@ public:
         const std::string rot = " " + std::to_string(deg);
         const std::string& id = c.component.footprint_id.empty() ? fp.id : c.component.footprint_id;
         out += "  (footprint " + KiCadPcbWriter::quote(id) + " (layer \"F.Cu\") (at " + abs_xy(c.origin) + rot + ")\n";
-        out += "    (attr through_hole)\n";
+        const bool smd_part = std::ranges::any_of(fp.pads, [](const footprint::PadDef& p) { return p.is_smd(); });
+        out += smd_part ? "    (attr smd)\n" : "    (attr through_hole)\n";
         // Labels above / below the body (local y up: +body.max is "above").
         fp_text("reference", c.component.ref, -(fp.body.max.y + 1'270'000));
         fp_text("value", c.component.value.empty() ? fp.id : c.component.value, -(fp.body.min.y - 1'270'000));
@@ -99,6 +101,19 @@ public:
         for (const footprint::PadDef& pd : fp.pads) {
             const std::string num = std::to_string(pd.pin);
             const std::string at = " (at " + local_xy(pd.pos) + rot + ")";  // pad angle is absolute in KiCad
+            if (pd.is_smd()) {
+                // SMD land: size in the footprint's own frame (KiCad rotates
+                // it by the pad angle), no drill, copper + paste + mask of
+                // the mount side: F.* on a 2-layer board, B.* on a 1-layer one.
+                const char* side = copper_layers_ == 1 ? "B" : "F";
+                std::string net;
+                if (const auto it = c.component.pad_nets.find(pd.pin); it != c.component.pad_nets.end())
+                    net = pad_net(it->second);
+                out += "    (pad " + KiCadPcbWriter::quote(num) + " smd rect" + at + " (size " + mm(pd.width_nm) + " " +
+                       mm(pd.height_nm) + ") (layers \"" + side + ".Cu\" \"" + side + ".Paste\" \"" + side +
+                       ".Mask\")" + net + ")\n";
+                continue;
+            }
             if (!pd.plated) {
                 out += "    (pad \"\" np_thru_hole circle" + at + " (size " + mm(pd.drill) + " " + mm(pd.drill) +
                        ") (drill " + mm(pd.drill) + ") (layers \"*.Cu\" \"*.Mask\"))\n";
@@ -235,6 +250,7 @@ public:
 private:
     const placer::PlacedBoard&           placed_;
     const footprint::DesignRules&        rules_;
+    int                                  copper_layers_ = 2;  ///< 1 or 2: SMD lands go to B.* or F.*
     std::vector<std::string>             names_;    // spice NetId → emitted name
     std::unordered_map<std::string, int> by_name_;  // emitted name → KiCad id
 };
@@ -281,7 +297,7 @@ std::optional<std::string> KiCadPcbWriter::render(const placer::PlacedBoard& pla
         }
         if (layers != 1 && layers != 2) return std::nullopt;
 
-        Emitter e{placed, rules};
+        Emitter e{placed, rules, layers};
         std::string& o = e.out;
         o += "(kicad_pcb (version 20221018) (generator \"junior_circuits\")\n";
         o += "  (general (thickness " + format_mm6(kKiCadBoardThicknessNm) + "))\n";

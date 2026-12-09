@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
 // @file component_mapper.hpp
-// @brief Phase 2B: LTspice logical components -> physical THT footprints.
+// @brief Phase 2B: LTspice logical components -> physical footprints (THT,
+//        plus the SOIC-8 / SOIC-14 SMD op-amp packages of Phase 6B).
 //
 // The mapper turns every spice::SpiceComponent into a MappedComponent: a
 // suggested FootprintDef plus a pad-number -> net binding. Pins are always
@@ -22,12 +23,38 @@
 // cathode on square pad 1. Binding by index would solder every diode in
 // backwards; binding "K" -> pad 1 and "A" -> pad 2 matches the cathode band.
 //
+// Op-amps (Phases 6A / 6B)
+//   Op-amp pins are bound by ROLE (In+, In-, V+, V-, OUT), never by SPICE
+//   order. The package capacity comes from the part number in the Value or
+//   symbol name (TLC2274 / LM324 / TL074 / TL084 -> 4 op-amps, TL072 / LM358
+//   / NE5532 -> 2) or from the number of units drawn (U1A..U1D). DIP-8 and
+//   SOIC-8 share one pinout per capacity, as do DIP-14 and SOIC-14:
+//     single 8-pin : 2 In-, 3 In+, 4 V-, 6 OUT, 7 V+
+//     dual   8-pin : A 1 OUT / 2 In- / 3 In+, B 5 In+ / 6 In- / 7 OUT, 4 V-, 8 V+
+//     quad  14-pin : A 1/2/3, B 7/6/5, C 8 OUT / 9 In- / 10 In+,
+//                    D 14 OUT / 13 In- / 12 In+, 4 V+, 11 V-
+//   A footprint override that moves an op-amp to another of these packages
+//   re-derives the map for it.
+//
+// Zero-pin IC guard (Phase 6B)
+//   An IC ("U"/"X" designator or IC category) whose symbol geometry is
+//   unknown (no .asy found, e.g. INA128) has 0 pins, so the netlist holds no
+//   connection for it. The mapper reports "IC <ref> has 0 mapped pins
+//   (symbol .asy missing or unmapped)" and keeps it NeedsReview even under
+//   an override; router::DrcChecker independently fails a board with a
+//   placed IC whose pads carry no net.
+//
+// SMD + LabDIY (Phase 6B)
+//   map(graph, overrides, RulePreset::LabDIY) warns for every part on an SMD
+//   footprint: 0.80 mm DIY traces exceed 0.60 mm SOIC lands.
+//
 // Units: none of its own (footprints are in nm, nets are logical).
 // Callers / dependencies
 //   future placer + GUI review table. Depends on spice/circuit_graph and
 //   footprint/footprint_db.
 #pragma once
 
+#include "footprint/design_rules.hpp"
 #include "footprint/footprint_db.hpp"
 #include "spice/circuit_graph.hpp"
 
@@ -119,10 +146,12 @@ public:
     /// @brief Maps every component and synthesizes I/O headers.
     /// @param graph     Phase 1 netlist.
     /// @param overrides GUI decisions; presence confirms a component.
+    /// @param preset    Manufacturing preset the board is made for, if known:
+    ///                  LabDIY adds a warning for every SMD footprint.
     /// @return The mapped design. O(components · pins + overrides).
     /// @note Never throws on bad overrides: they become warnings and keep the lock.
-    [[nodiscard]] MappedDesign map(const spice::CircuitGraph& graph,
-                                   const OverrideMap& overrides = {}) const;
+    [[nodiscard]] MappedDesign map(const spice::CircuitGraph& graph, const OverrideMap& overrides = {},
+                                   std::optional<RulePreset> preset = std::nullopt) const;
 };
 
 }  // namespace pcb::footprint

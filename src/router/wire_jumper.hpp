@@ -97,9 +97,9 @@
 //   Integer nm, board frame (origin lower-left, y up), as BoardBridge.
 //
 // Complexity
-//   Two routing runs; the jumper run has 3 layers on a 0.127 mm grid, i.e.
-//   ~1.9× the nodes per layer of the 0.1 mm grid: roughly 5–6× the cost of
-//   the 1-layer pass.
+//   Two routing runs; the jumper run has 3 layers on the same 0.127 mm grid
+//   as the planar pass (BoardBridge's default since Phase 6B), plus the
+//   straight-run constraint: roughly 3–5× the cost of the 1-layer pass.
 //
 // Callers / dependencies
 //   tests/wire_jumper_test, future Phase 4B.2 (jumper export) and the GUI.
