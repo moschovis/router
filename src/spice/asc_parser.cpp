@@ -66,6 +66,17 @@ namespace {
     return slash == std::string_view::npos ? path : path.substr(slash + 1);
 }
 
+/// @return true for a symbol of LTspice's op-amp library folder
+///         ("Opamps\\LT1001", "opamps/OP07"); the folder name is the only
+///         evidence available when the .asy itself is missing.
+[[nodiscard]] bool is_opamp_library_symbol(std::string_view path) noexcept {
+    const std::size_t slash = path.find_last_of("\\/");
+    if (slash == std::string_view::npos) return false;
+    std::string_view dir = path.substr(0, slash);
+    if (const std::size_t up = dir.find_last_of("\\/"); up != std::string_view::npos) dir.remove_prefix(up + 1);
+    return iequals(dir, "Opamps");
+}
+
 [[nodiscard]] std::optional<std::int32_t> parse_int(std::string_view s) noexcept {
     if (!s.empty() && s.front() == '+') s.remove_prefix(1);
     std::int32_t v = 0;
@@ -396,6 +407,18 @@ private:
         if (!def) {
             if (const SymbolDef* b = find_builtin_symbol(symbol)) def = *b;
         }
+        if (!def && is_opamp_library_symbol(symbol)) {
+            // A named op-amp of LTspice's "Opamps" library (LT1001, LT1028,
+            // ...) whose .asy is not on the search path. The stock single
+            // op-amp symbols share opamp2's pin frame, so assume it rather
+            // than drop all five connections; the part stays NeedsReview
+            // (not a standard symbol) and build_components() warns.
+            const SymbolDef* o2 = find_builtin_symbol("opamp2");
+            def = *o2;
+            def->name = to_lower(base);
+            def->builtin = false;
+            assumed_opamp_geometry_.insert(key);
+        }
         auto [it, inserted] = symbol_cache_.emplace(key, std::move(def));
         (void)inserted;
         return it->second ? &*it->second : nullptr;
@@ -455,6 +478,10 @@ private:
                                  ": no pin geometry, its connections cannot be extracted"
                                  " (provide the .asy via the symbol search path)");
             } else {
+                if (assumed_opamp_geometry_.contains(to_lower(s.symbol)))
+                    warn(s.line, "symbol '" + s.symbol + "' for " + c.ref +
+                                     " not found: assuming the opamp2 pin frame (In+, In-, V+, V-, OUT);"
+                                     " provide the .asy via the symbol search path to confirm");
                 std::uint32_t index = 0;
                 for (const SymbolPinDef& pd : def->pins) {
                     SpicePin p;
@@ -725,6 +752,7 @@ private:
     std::vector<RawSymbol> symbols_;  // `current` is reset before every push_back
 
     std::map<std::string, std::optional<SymbolDef>> symbol_cache_;
+    std::set<std::string>                           assumed_opamp_geometry_;  ///< lower(symbol) given opamp2 pins
     std::vector<WorkComponent>                      work_;
     std::map<SchPoint, std::uint32_t>               nodes_;
     DisjointSet                                     dsu_;

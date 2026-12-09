@@ -3,6 +3,9 @@
 // @file main_gui.cpp
 // @brief Entry point of junior_pcb_gui (Phase 5B): `junior_pcb_gui [file.asc]`
 //        opens the desktop window, optionally with a schematic preloaded.
+//        Phase 6A: schematics can also be chosen with [ Browse... ] or
+//        dropped on the window; AppWindow registers the GLFW drop callback
+//        itself, because it owns the GLFWwindow and the state it loads into.
 //
 // Callers / dependencies: the OS. Depends on gui/app_window. Returns 1 if the
 // window cannot be created (no display / no OpenGL 3.0 driver).

@@ -7,6 +7,7 @@
 #include "gui/app_window.hpp"
 
 #include "footprint/footprint_db.hpp"
+#include "gui/file_dialog.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -14,6 +15,18 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <GLFW/glfw3.h>  // after ImGui; includes the system <GL/gl.h> for glClear / glViewport
+#ifdef _WIN32
+// glfwGetWin32Window(): owner HWND of the file dialog. glfw3native.h pulls in
+// <windows.h>: keep its min / max macros away from std::min / std::max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -68,6 +81,9 @@ AppWindow::AppWindow(Options options) {
         if (window_ == nullptr) throw std::runtime_error("cannot create a window with an OpenGL 3.0 context");
         glfwMakeContextCurrent(window_);
         glfwSwapInterval(1);  // vsync: paces the loop, no busy spinning
+        // Drag-and-drop: on_drop() finds this object through the user pointer.
+        glfwSetWindowUserPointer(window_, this);
+        glfwSetDropCallback(window_, &AppWindow::on_drop);
 
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -88,7 +104,10 @@ AppWindow::AppWindow(Options options) {
 
     path_input_ = options.initial_asc;
     if (!path_input_.empty()) state_.load_schematic(path_input_);
-    else state_.log("Ready. Enter the path of an LTspice .asc schematic and press Load.");
+    else
+        state_.log(has_native_file_dialog()
+                       ? "Ready. Browse for an LTspice .asc schematic, drop one on the window, or type its path."
+                       : "Ready. Drop an LTspice .asc schematic on the window, or type its path and press Load.");
 }
 
 AppWindow::~AppWindow() {
@@ -97,6 +116,10 @@ AppWindow::~AppWindow() {
 }
 
 void AppWindow::shutdown() noexcept {
+    if (window_ != nullptr) {
+        glfwSetDropCallback(window_, nullptr);  // no callback may reach a dying AppWindow
+        glfwSetWindowUserPointer(window_, nullptr);
+    }
     if (opengl_backend_) ImGui_ImplOpenGL3_Shutdown();
     if (glfw_backend_) ImGui_ImplGlfw_Shutdown();
     if (imgui_context_) ImGui::DestroyContext();
@@ -116,6 +139,7 @@ int AppWindow::run() {
             continue;
         }
         poll_pipeline();
+        handle_dropped_files();  // between frames: may reload and re-map
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -158,6 +182,52 @@ void AppWindow::poll_pipeline() {
         state_.last_error_message = e.what();
         state_.log(std::string{"ERROR: "} + e.what());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Schematic input: Browse... and drag-and-drop
+// ---------------------------------------------------------------------------
+
+void AppWindow::on_drop(GLFWwindow* window, int count, const char** paths) {
+    // Called from inside glfwPollEvents(): only record (see header).
+    auto* self = static_cast<AppWindow*>(glfwGetWindowUserPointer(window));
+    if (self == nullptr || paths == nullptr) return;
+    for (int i = 0; i < count; ++i)
+        if (paths[i] != nullptr) self->dropped_paths_.emplace_back(paths[i]);  // GLFW hands UTF-8
+}
+
+void AppWindow::handle_dropped_files() {
+    if (dropped_paths_.empty()) return;
+    std::vector<std::string> paths;
+    paths.swap(dropped_paths_);
+    if (job_.valid()) {
+        state_.log("WARNING: drop ignored: the pipeline is running");
+        return;
+    }
+    const std::optional<std::string> asc = first_schematic_path(paths);
+    if (!asc) {
+        state_.log("WARNING: drop ignored: no .asc schematic among " + std::to_string(paths.size()) + " file(s) (" +
+                   paths.front() + (paths.size() > 1 ? ", ..." : "") + ")");
+        return;
+    }
+    path_input_ = *asc;
+    state_.log("Dropped " + *asc);
+    state_.load_schematic(path_input_);
+}
+
+void AppWindow::browse_for_schematic() {
+    void* owner = nullptr;
+#ifdef _WIN32
+    owner = glfwGetWin32Window(window_);
+#endif
+    if (const std::optional<std::string> path = open_schematic_file_dialog(owner)) {
+        path_input_ = *path;
+        state_.load_schematic(path_input_);
+    }
+    // The modal dialog swallowed the button / key releases: clear ImGui's
+    // input state so nothing stays "held" when the frame loop resumes.
+    ImGui::GetIO().ClearInputKeys();
+    ImGui::GetIO().ClearEventsQueue();
 }
 
 // ---------------------------------------------------------------------------
@@ -259,11 +329,25 @@ void AppWindow::draw_deadlock_dialog() {
 
 void AppWindow::draw_schematic_section() {
     heading("Schematic Input");
-    ImGui::SetNextItemWidth(-90.0f);
-    const bool enter = ImGui::InputTextWithHint("##asc", "C:/path/to/circuit.asc", &path_input_,
+    // Path box, then [ Browse... ] and [ Load / Reload ] on the same row; the
+    // box takes what the two buttons leave.
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const bool native = has_native_file_dialog();
+    const float buttons_w = ImGui::CalcTextSize("Load / Reload").x + st.FramePadding.x * 2.0f +
+                            (native ? ImGui::CalcTextSize("Browse...").x + st.FramePadding.x * 2.0f + st.ItemSpacing.x
+                                    : 0.0f);
+    ImGui::SetNextItemWidth(-(buttons_w + st.ItemSpacing.x));
+    const bool enter = ImGui::InputTextWithHint("##asc", "C:/path/to/circuit.asc  (or drop a file here)", &path_input_,
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
+    bool browse = false;
+    if (native) {
+        ImGui::SameLine();
+        browse = ImGui::Button("Browse...");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose an LTspice .asc schematic");
+    }
     ImGui::SameLine();
     if ((ImGui::Button("Load / Reload") || enter) && !path_input_.empty()) state_.load_schematic(path_input_);
+    if (browse) browse_for_schematic();  // after the row: the dialog blocks until closed
 
     if (state_.schematic_loaded) {
         const spice::CircuitGraph& g = state_.circuit;

@@ -68,9 +68,35 @@ struct Suggestion {
     return {};
 }
 
+/// @brief Electrical role of an op-amp symbol pin.
+enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out };
+
+/// @return The role of a pin name of LTspice's op-amp symbols. Matched
+///         case-insensitively: the stock symbols spell "In+", "In-", "V+",
+///         "V-", "OUT", but vendor .asy files also use "IN+", "Out", ...
+[[nodiscard]] OpampRole opamp_role(std::string_view n) {
+    const std::string l = lower(n);
+    if (l == "in+") return OpampRole::InPlus;
+    if (l == "in-") return OpampRole::InMinus;
+    if (l == "v+") return OpampRole::VPlus;
+    if (l == "v-") return OpampRole::VMinus;
+    if (l == "out") return OpampRole::Out;
+    return OpampRole::None;
+}
+
 /// @return true for the pin names of LTspice's op-amp symbols.
-[[nodiscard]] bool is_opamp_pin(std::string_view n) {
-    return n == "In+" || n == "In-" || n == "V+" || n == "V-" || n == "OUT";
+[[nodiscard]] bool is_opamp_pin(std::string_view n) { return opamp_role(n) != OpampRole::None; }
+
+/// @return true if every pin is an op-amp pin and the inputs and output are
+///         all present: the symbol IS an op-amp, whatever it is called
+///         (opamp2, a vendor part such as Opamps\LT1001, a custom .asy).
+[[nodiscard]] bool looks_like_opamp(const SpiceComponent& c) {
+    if (c.pins.empty() || !std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
+        return false;
+    const auto has = [&](OpampRole r) {
+        return std::ranges::any_of(c.pins, [&](const SpicePin& p) { return opamp_role(p.name) == r; });
+    };
+    return has(OpampRole::InPlus) && has(OpampRole::InMinus) && has(OpampRole::Out);
 }
 
 /// @brief Unrecognised IC: smallest DIP, pins in SPICE order, plus a warning.
@@ -101,10 +127,27 @@ struct Suggestion {
 
     Suggestion s;
     if (units.size() == 1 && units.front().empty()) {
+        // Industry-standard single op-amp DIP-8 (LM741, TL071, NE5534, OP07):
+        // 1 offset null, 2 In-, 3 In+, 4 V-, 5 offset null, 6 OUT, 7 V+, 8 NC.
+        // Bound by ROLE, never by SPICE order (In+, In-, V+, V-, OUT would
+        // otherwise land on pads 1..5 and swap the inputs with the nulls).
         s.footprint_id = "DIP-8";
-        const PinMap all = by_name({{"In-", 2}, {"In+", 3}, {"V-", 4}, {"OUT", 6}, {"V+", 7}});
-        for (const SpicePin& p : c.pins) s.pin_map.emplace(p.name, all.at(p.name));
-        if (!has_pin(c, "V+") || !has_pin(c, "V-"))
+        for (const SpicePin& p : c.pins) {
+            std::uint32_t pad = 0;
+            switch (opamp_role(p.name)) {
+                case OpampRole::InMinus: pad = 2; break;
+                case OpampRole::InPlus: pad = 3; break;
+                case OpampRole::VMinus: pad = 4; break;
+                case OpampRole::Out: pad = 6; break;
+                case OpampRole::VPlus: pad = 7; break;
+                case OpampRole::None: break;  // excluded by the all_of() check above
+            }
+            s.pin_map.emplace(p.name, pad);
+        }
+        const auto has_role = [&](OpampRole r) {
+            return std::ranges::any_of(c.pins, [&](const SpicePin& p) { return opamp_role(p.name) == r; });
+        };
+        if (!has_role(OpampRole::VPlus) || !has_role(OpampRole::VMinus))
             s.notes.push_back("op-amp symbol '" + c.symbol +
                               "' has no supply pins: DIP-8 pads 4 (V-) and 7 (V+) stay unconnected");
         return s;
@@ -129,11 +172,14 @@ struct Suggestion {
     for (const SpicePin& p : c.pins) {
         const auto u = static_cast<std::size_t>(std::ranges::find(units, p.unit) - units.begin());
         std::uint32_t pad = 0;
-        if (p.name == "OUT") pad = sides[u].out;
-        else if (p.name == "In-") pad = sides[u].inm;
-        else if (p.name == "In+") pad = sides[u].inp;
-        else if (p.name == "V+") pad = vplus;
-        else pad = vminus;
+        switch (opamp_role(p.name)) {
+            case OpampRole::Out: pad = sides[u].out; break;
+            case OpampRole::InMinus: pad = sides[u].inm; break;
+            case OpampRole::InPlus: pad = sides[u].inp; break;
+            case OpampRole::VPlus: pad = vplus; break;
+            case OpampRole::VMinus:
+            case OpampRole::None: pad = vminus; break;  // None excluded by the all_of() check above
+        }
         s.pin_map.emplace(pin_key(p), pad);  // shared V+/V- of all units land on one pad
     }
     return s;
@@ -170,6 +216,10 @@ struct Suggestion {
     if (base == "opamp" || base == "opamp2" || base == "universalopamp2") return opamp(c);
     if (!c.unit_refs.empty() && std::ranges::all_of(c.pins, [](const SpicePin& p) { return is_opamp_pin(p.name); }))
         return opamp(c);
+    // Named op-amp symbols (Opamps\LT1001, a vendor .asy, ...): a single
+    // unit whose pins are exactly the op-amp roles. Before Phase 6A these
+    // fell through to generic_ic() and were bound in SPICE order.
+    if (looks_like_opamp(c)) return opamp(c);
 
     // Custom symbols (.asy from the search path): guess from the category.
     const std::size_t n = c.pins.size();

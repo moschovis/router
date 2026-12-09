@@ -18,8 +18,9 @@ offline. It is built in phases on the `feature/ltspice-to-pcb` branch:
 | 5A    | Native KiCad `.kicad_pcb` writer (KiCad 7/8) | `src/export/kicad_pcb_writer.*` | done |
 | 5B    | Dear ImGui GUI: state model, review table, pipeline runner | `src/gui/` | done |
 | 5C    | Board canvas, 1-layer deadlock dialog, 2-layer Gerber/drill, static build | `src/gui/`, `src/export/fabrication_exporter.*` | done |
+| 6A    | Native file browser, drag-and-drop `.asc`, layer clarity + DRC markers, post-route connectivity/DRC checker, op-amp pin audit | `src/gui/file_dialog.*`, `src/gui/`, `src/router/drc_checker.*`, `src/spice/`, `src/footprint/` | done |
 
-## Quality standard (required for every commit, and for Phases 3, 4 and 5)
+## Quality standard (required for every commit, and for Phases 3 to 6)
 
 A phase or change is **not** ready to commit until all of the following hold.
 
@@ -79,6 +80,15 @@ Phase-specific topics that must be documented this way:
   - the board canvas projection (nm, y up to pixels, y down), ImDrawList
     clipping and what is cached between frames;
   - the 1-layer deadlock dialog: when it opens and what each answer runs.
+- **Phase 6A (Browse / drop / DRC):**
+  - the native file dialog per platform and the UTF-16 to UTF-8 conversion;
+  - why dropped paths are recorded in the GLFW callback and loaded between
+    frames;
+  - the DRC's physical model (capsules, layer masks, which features bridge
+    layers), the clearance arithmetic and its rounding tolerance;
+  - the Union-Find connectivity rule and how an unconnected pin is decided;
+  - op-amp pins bound by role (In+ 3, In- 2, V- 4, OUT 6, V+ 7 on DIP-8),
+    never by SPICE order.
 
 ### 3. Zero warnings, all tests passing
 
@@ -104,7 +114,7 @@ offline machines configure with `-DPCB_BUILD_GUI=OFF`: the GUI logic
 and `junior_pcb_gui` with `-static -static-libgcc -static-libstdc++`, so the
 executables need no MSYS2 runtime DLLs. Check with
 `objdump -p build/junior_pcb_gui.exe | grep "DLL Name"`: only Windows system
-DLLs may remain.
+DLLs may remain (`comdlg32.dll`, used by the Phase 6A file dialog, is one).
 
 ### 4. Documentation-only changes
 

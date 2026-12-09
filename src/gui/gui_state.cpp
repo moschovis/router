@@ -228,6 +228,16 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
         r.routing_complete = r.unrouted_nets.empty();
         if (!r.routing_complete) log("WARNING: unrouted nets (airwires): " + join(r.unrouted_nets));
 
+        // 4b. Independent DRC of the copper about to be exported (Phase 6A).
+        //     Informational: an incomplete export legitimately has open pins.
+        r.drc_report = router::DrcChecker::verify(r.placed_board, rules, r.board_paths, r.board_jumpers, s.layer_count);
+        r.drc_ran = true;
+        {
+            const std::vector<std::string> lines = r.drc_report.summary_lines(20);
+            const std::string prefix = r.drc_report.passed() ? "" : "WARNING: ";
+            for (const std::string& l : lines) log(prefix + l);
+        }
+
         // 5. Ground pour on B.Cu.
         r.pour_result = plane::GroundPourEngine::generate(pour_board, pour_tracks, rules);
         const plane::GroundPourResult& pr = r.pour_result;
@@ -275,6 +285,35 @@ PipelineRun execute_pipeline(const PipelineInputs& in) {
         log(std::string{"ERROR: "} + e.what());
     }
     return r;
+}
+
+std::vector<Point> router_conflict_points(const router::RoutingResult& rr, Coord bucket_nm) {
+    std::vector<Point> out;
+    if (rr.conflict_cells == 0 || bucket_nm <= 0) return out;
+    // NetRoute::cells is sorted and unique per net, so a node counted twice
+    // is claimed by two different nets: a real overlap of their copper.
+    std::map<std::uint32_t, int> users;
+    for (const router::NetRoute& nr : rr.routes.routes)
+        for (const grid::CellIndex c : nr.cells) ++users[c.value()];
+    std::set<std::pair<Wide, Wide>> buckets;
+    for (const auto& [cell, n] : users) {
+        if (n < 2) continue;
+        const Point p = rr.grid.xf.to_nm(rr.grid.grid.pos(grid::CellIndex{cell}));
+        // floor_div: buckets stay aligned across the origin (negative nm cannot
+        // occur on a board, but the rounding direction is then irrelevant).
+        if (buckets.emplace(floor_div(p.x, bucket_nm), floor_div(p.y, bucket_nm)).second) out.push_back(p);
+    }
+    return out;
+}
+
+std::optional<std::string> first_schematic_path(std::span<const std::string> paths) {
+    for (const std::string& p : paths) {
+        if (p.size() < 4) continue;
+        std::string ext = p.substr(p.size() - 4);
+        for (char& c : ext) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);  // ASCII only: UTF-8 safe
+        if (ext == ".asc") return p;
+    }
+    return std::nullopt;
 }
 
 std::vector<std::array<Point, 2>> ratsnest(const placer::PlacedBoard& placed,
@@ -503,6 +542,8 @@ void GuiState::apply(PipelineRun run) {
     jumper_result = std::move(run.jumper_result);
     pour_result = std::move(run.pour_result);
     outputs = std::move(run.outputs);
+    drc_report = std::move(run.drc_report);
+    drc_ran = run.drc_ran;
     ++result_generation;  // the canvas re-caches geometry and re-fits
 }
 

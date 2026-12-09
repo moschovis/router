@@ -21,10 +21,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using pcb::gui::GuiState;
 using pcb::gui::PipelineBlock;
@@ -311,6 +313,9 @@ void test_end_to_end(const fs::path& dir) {
     check_kicad(s.outputs.kicad_pcb, s.routing_result.via_count, true);
     check_package(s.outputs.fabrication_dir, true);
     CHECK(log_contains(s, "2-layer Gerber + drill package"));
+    // Phase 6A: the independent DRC ran on the exported copper and passed.
+    CHECK(s.drc_ran && s.drc_report.passed() && s.drc_report.net_count > 0);
+    CHECK(log_contains(s, "DRC passed: 0 violations"));
     std::printf("  2-layer: %s + F_Cu/B_Cu Gerbers, %.1f mm wire, %zu vias, routing %s\n",
                 s.outputs.kicad_pcb.filename().string().c_str(),
                 static_cast<double>(s.routing_result.total_wirelength_nm) / 1e6, s.routing_result.via_count,
@@ -353,6 +358,7 @@ GuiState deadlocked(const fs::path& dir) {
     CHECK(!s.unrouted_nets.empty() && s.board_layer_count == 1);
     CHECK(!fs::exists(dir / "output" / "amp.kicad_pcb"));  // nothing written yet
     CHECK(log_contains(s, "deadlock"));
+    CHECK(!s.drc_ran);  // stopped before the DRC: nothing is exported
     return s;
 }
 
@@ -494,8 +500,24 @@ void test_ratsnest(const fs::path& dir) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Drag-and-drop payload (Phase 6A)
+// ---------------------------------------------------------------------------
+void test_drop_paths() {
+    using pcb::gui::first_schematic_path;
+    const std::vector<std::string> mixed = {"C:/x/readme.txt", "C:/x/amp.ASC", "C:/x/b.asc"};
+    CHECK(first_schematic_path(mixed) == std::optional<std::string>{"C:/x/amp.ASC"});
+    const std::vector<std::string> none = {"C:/x/amp.asy", "asc", "C:/x/a.asc.bak"};
+    CHECK(!first_schematic_path(none).has_value());
+    CHECK(!first_schematic_path(std::vector<std::string>{}).has_value());
+    // Greek UTF-8 file name ("kyklwma" in Greek letters): bytes pass through untouched.
+    const std::vector<std::string> utf8 = {"C:/\xce\xba\xcf\x8d\xce\xba\xce\xbb\xcf\x89\xce\xbc\xce\xb1.asc"};
+    CHECK(first_schematic_path(utf8) == std::optional<std::string>{utf8[0]});
+}
+
 int main() {
     const fs::path dir = make_workdir();
+    test_drop_paths();
     test_overrides(dir);
     test_gate(dir);
     test_end_to_end(dir);

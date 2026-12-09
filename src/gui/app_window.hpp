@@ -37,6 +37,23 @@
 //   nothing exported. The Board View shows the deadlocked attempt with its
 //   airwires while the dialog is up.
 //
+// Schematic input: Browse... and drag-and-drop (Phase 6A)
+//   Three ways to name the schematic, all ending in GuiState::load_schematic():
+//     * typing the path + Enter / "Load / Reload";
+//     * [ Browse... ]: open_schematic_file_dialog() (native GetOpenFileNameW
+//       on Windows, owned by this window's HWND so it is modal to it); a
+//       chosen file replaces the path box and is loaded immediately;
+//     * dropping a file on the window: GLFW's drop callback (registered with
+//       glfwSetDropCallback, AppWindow reached through the window user
+//       pointer) only RECORDS the UTF-8 paths. They are consumed at the top
+//       of the next frame (handle_dropped_files()), never inside
+//       glfwPollEvents(), so loading — which re-maps the design and replaces
+//       vectors the panels iterate — happens between frames. The first
+//       ".asc" of the drop is loaded (first_schematic_path()); a drop during
+//       a pipeline run is refused with a log line, like the disabled inputs.
+//   The ImGui GLFW backend installs its own input callbacks but neither the
+//   drop callback nor the user pointer, so nothing is chained or displaced.
+//
 // Review lock
 //   The RUN button is wrapped in BeginDisabled(!state.pipeline_gate().allowed),
 //   and the gate is closed while MappedDesign::has_unconfirmed_components():
@@ -66,6 +83,7 @@
 
 #include <future>
 #include <string>
+#include <vector>
 
 struct GLFWwindow;
 
@@ -109,6 +127,10 @@ private:
     void draw_pipeline_section();
     void draw_log_console();
     void draw_deadlock_dialog();
+    void browse_for_schematic();   ///< [ Browse... ]: native dialog → load
+    void handle_dropped_files();   ///< consumes dropped_paths_ (start of a frame)
+    /// GLFW drop callback: records the paths for handle_dropped_files().
+    static void on_drop(GLFWwindow* window, int count, const char** paths);
     void start_pipeline();                       ///< normal run (gate checked)
     void start_pipeline(PipelineInputs inputs);  ///< run on given inputs (deadlock answers)
     void poll_pipeline();
@@ -127,6 +149,7 @@ private:
     std::size_t              last_log_size_ = 0;   ///< scroll to bottom when the log grows
     BoardCanvas              canvas_;              ///< "Board View" tab
     std::uint64_t            shown_generation_ = 0;  ///< last result the tab bar reacted to
+    std::vector<std::string> dropped_paths_;       ///< UTF-8 paths from on_drop(), pending
 };
 
 }  // namespace pcb::gui

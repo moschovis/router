@@ -59,6 +59,16 @@
 //                                   ▼
 //                                 Ready (nothing exported)
 //
+// Post-route DRC (Phase 6A)
+//   After routing (and before the pour and the export), execute_pipeline()
+//   runs router::DrcChecker::verify() on exactly the copper it is about to
+//   export: polylines, vias, jumper pads, pads, keepouts and the outline,
+//   independently of the router's grid. The verdict is logged — one
+//   "DRC passed: ..." line, or a "WARNING: DRC FAILED ..." line followed by
+//   one line per unconnected pin / violation — and kept in PipelineRun /
+//   GuiState::drc_report, whose violation locations the board view marks.
+//   A deadlocked 1-layer attempt stops before the DRC (nothing is exported).
+//
 // Threading rules
 //   GuiState is owned by the UI thread and is never shared. The pipeline is
 //   split into snapshot() (UI thread: copies the inputs), execute_pipeline()
@@ -87,6 +97,7 @@
 #include "placer/placer_types.hpp"
 #include "plane/ground_pour.hpp"
 #include "router/board_bridge.hpp"
+#include "router/drc_checker.hpp"
 #include "router/wire_jumper.hpp"
 #include "spice/circuit_graph.hpp"
 
@@ -94,6 +105,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -179,6 +192,8 @@ struct PipelineRun {
     std::vector<std::string>         unrouted_nets;    ///< sorted; drawn as airwires
     bool                             deadlock = false;  ///< 1-layer deadlock: stopped before export
     bool                             incomplete_export = false;  ///< exported with airwires, no Gerbers
+    router::DrcReport                drc_report;       ///< independent post-route DRC (Phase 6A)
+    bool                             drc_ran = false;  ///< false: stopped before the DRC (deadlock, error)
 };
 
 /// @brief The complete GUI state (see file header for the state machine).
@@ -223,6 +238,10 @@ struct GuiState {
     bool                            deadlock_pending = false;   ///< the dialog must be shown
     bool                            incomplete_export = false;
     std::uint64_t                   result_generation = 0;  ///< +1 per apply(): canvas cache key
+
+    // -- Post-route DRC (Phase 6A) ----------------------------------------------------
+    router::DrcReport               drc_report;         ///< of the last run (see PipelineRun)
+    bool                            drc_ran = false;
 
     /// @brief Fills available_footprints. O(library size).
     GuiState();
@@ -304,6 +323,24 @@ struct GuiState {
 };
 
 // -- Pure functions (any thread) ----------------------------------------------------------
+
+/// @brief Where an unconverged route still overlaps (Phase 6A board-view
+///        markers): the routing-grid nodes claimed by the routes of two or
+///        more nets, converted to the board frame (GridTransform::to_nm) and
+///        thinned to one point per `bucket_nm` square, so an overlap running
+///        along a track gives a row of markers rather than one per 0.1 mm node.
+/// @return Board-frame points (nm, y up); empty when rr.conflict_cells == 0.
+///         Clearance-halo conflicts without a shared node are not included:
+///         the DRC's Clearance findings mark those. O(Σ route cells).
+[[nodiscard]] std::vector<Point> router_conflict_points(const router::RoutingResult& rr,
+                                                        Coord bucket_nm = 1'000'000);
+
+/// @brief Picks the schematic out of a drag-and-drop payload (GLFW drop
+///        callback, UTF-8 paths): the first path whose extension is ".asc"
+///        (case-insensitive).
+/// @return The path, or nullopt if none of the dropped files is an .asc.
+///         O(total path length).
+[[nodiscard]] std::optional<std::string> first_schematic_path(std::span<const std::string> paths);
 
 /// @brief Runs the full pipeline on a snapshot: map → place → route (2-layer
 ///        BoardBridge, or 1 layer per in.one_layer_strategy) → B.Cu ground

@@ -102,6 +102,8 @@ add_library(router_core
   src/router/board_bridge.cpp
   # Wire jumpers for single-sided boards (Phase 4B.1).
   src/router/wire_jumper.cpp
+  # Independent post-route connectivity + geometric DRC (Phase 6A).
+  src/router/drc_checker.cpp
   # Copper ground pour + thermal reliefs (Phase 4C.1).
   src/plane/ground_pour.cpp
   # Fabrication export: RS-274X Gerber + Excellon drill (Phase 4C.2).
@@ -184,8 +186,15 @@ if(PCB_BUILD_GUI)
   add_executable(junior_pcb_gui
     src/gui/main_gui.cpp
     src/gui/app_window.cpp
-    src/gui/board_canvas.cpp)
+    src/gui/board_canvas.cpp
+    # Native [ Browse... ] dialog (Phase 6A): GetOpenFileNameW on Windows.
+    src/gui/file_dialog.cpp)
   target_link_libraries(junior_pcb_gui PRIVATE gui_core imgui_glfw_gl3 pcb_warnings)
+  # comdlg32 is a Windows system DLL (import library from the toolchain), so
+  # it is compatible with PCB_STATIC_LINK: no MSYS2 runtime DLL is added.
+  if(WIN32)
+    target_link_libraries(junior_pcb_gui PRIVATE comdlg32)
+  endif()
   pcb_link_static(junior_pcb_gui)
   install(TARGETS junior_pcb_gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
@@ -228,6 +237,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(ground_pour_test    tests/ground_pour_test.cpp        router_core  LABELS integration)
   pcb_add_test(fabrication_export_test tests/fabrication_export_test.cpp router_core LABELS integration)
   pcb_add_test(kicad_export_test   tests/kicad_export_test.cpp       router_core  LABELS integration)
+  pcb_add_test(drc_checker_test    tests/drc_checker_test.cpp        router_core  LABELS integration)
   pcb_add_test(gui_logic_test      tests/gui_logic_test.cpp          gui_core     LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 

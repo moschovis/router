@@ -28,9 +28,25 @@
 // Layer stack (drawn bottom to top, as seen from the component side)
 //   pour (B.Cu, translucent) → B.Cu tracks (blue) → F.Cu tracks (red, 2-layer)
 //   → pads / vias (copper + dark drill) → M3 holes → silkscreen bodies and
-//   text → wire jumpers (yellow) → airwires (green) → cursor read-out.
-//   Track ends get round caps (a disk of the track width at each vertex):
-//   ImDrawList lines have butt ends, while the router's copper is a capsule.
+//   text → wire jumpers (yellow) → airwires (green) → DRC / conflict markers
+//   → cursor read-out.
+//   Each track polyline is ONE thick AddPolyline (joined, so a translucent
+//   track does not darken at its own vertices) plus round caps at its two
+//   ends: ImDrawList lines have butt ends, the router's copper is a capsule.
+//
+// Layer clarity (Phase 6A)
+//   F.Cu and B.Cu have their own colour-keyed toggles and are drawn
+//   semi-transparent with different alphas (B.Cu 200/255, F.Cu 150/255):
+//   where a F.Cu track crosses a B.Cu track — legal on two layers — the two
+//   colours MIX (purple), while two tracks overlapping on the SAME layer
+//   just stack one colour. Real overlaps are additionally marked:
+//     * DRC findings (GuiState::drc_report, the independent post-route DRC):
+//       magenta ring + cross at each Short / Clearance / Obstacle / edge
+//       violation, orange ring at each unconnected pin;
+//     * unconverged routing (RoutingResult::conflict_cells > 0): yellow
+//       diamonds at router_conflict_points(), the grid nodes two nets share.
+//   Markers have a fixed screen size (visible at any zoom) and a tooltip
+//   with the diagnostic line when hovered.
 //
 // Interaction
 //   Right or middle drag pans; the wheel zooms by 1.2× per notch about the
@@ -38,8 +54,8 @@
 //   check boxes toggle the visibility of each group.
 //
 // Complexity
-//   O(P + S + V + J + R + A) primitives per frame for pads, segments, vias,
-//   jumpers, pour rectangles and airwires (fewer when zoomed in).
+//   O(P + S + V + J + R + A + M) primitives per frame for pads, segments,
+//   vias, jumpers, pour rectangles, airwires and markers (fewer when zoomed in).
 //
 // Callers / dependencies
 //   gui/app_window ("Board View" tab). Depends on gui/gui_state,
@@ -68,6 +84,7 @@ public:
         bool pads = true;          ///< pads, vias, holes
         bool silkscreen = true;    ///< bodies, text, jumpers
         bool ratsnest = true;      ///< airwires of unrouted nets
+        bool drc_markers = true;   ///< DRC violations, unconnected pins, router conflicts
     };
 
     /// @brief Draws the toolbar and the canvas into the remaining space of
@@ -90,6 +107,7 @@ private:
     std::uint64_t                     cached_generation_ = std::numeric_limits<std::uint64_t>::max();
     std::vector<Box>                  pour_rects_;  ///< FabricationExporter::pour_rectangles of the last result
     std::vector<std::array<Point, 2>> airwires_;    ///< ratsnest() of the last result
+    std::vector<Point>                conflict_points_;  ///< router_conflict_points() of the last result
 };
 
 }  // namespace pcb::gui

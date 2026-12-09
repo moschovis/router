@@ -27,8 +27,11 @@ constexpr ImU32 kBoardFill  = IM_COL32(24, 48, 30, 255);   // FR-4 substrate
 constexpr ImU32 kOutline    = IM_COL32(205, 205, 205, 255);
 constexpr ImU32 kPourFill   = IM_COL32(60, 110, 220, 70);  // translucent B.Cu pour
 constexpr ImU32 kSpoke      = IM_COL32(70, 125, 235, 150);
-constexpr ImU32 kBackCu     = IM_COL32(70, 120, 235, 255);
-constexpr ImU32 kFrontCu    = IM_COL32(220, 60, 55, 235);
+// Semi-transparent copper (see header, "Layer clarity"): F.Cu over B.Cu mixes
+// to purple at a legal crossing; the alphas differ so either layer stays
+// readable when the other is drawn on top of it.
+constexpr ImU32 kBackCu     = IM_COL32(70, 120, 235, 200);
+constexpr ImU32 kFrontCu    = IM_COL32(235, 55, 50, 150);
 constexpr ImU32 kPadCu      = IM_COL32(200, 165, 60, 255);  // tinned THT pad
 constexpr ImU32 kVia        = IM_COL32(190, 190, 120, 255);
 constexpr ImU32 kDrill      = IM_COL32(15, 15, 15, 255);
@@ -36,7 +39,12 @@ constexpr ImU32 kSilk       = IM_COL32(235, 235, 210, 230);
 constexpr ImU32 kJumper     = IM_COL32(255, 230, 40, 255);
 constexpr ImU32 kAirwire    = IM_COL32(90, 255, 90, 220);
 constexpr ImU32 kHole       = IM_COL32(150, 150, 150, 255);
-
+constexpr ImU32 kDrcMark    = IM_COL32(255, 0, 255, 255);   // magenta: absent from every other layer
+constexpr ImU32 kOpenPin    = IM_COL32(255, 150, 0, 255);   // orange: unconnected pin
+constexpr ImU32 kConflict   = IM_COL32(255, 255, 0, 255);   // yellow: router conflict node
+constexpr ImU32 kMarkShadow = IM_COL32(0, 0, 0, 230);       // dark halo: contrast on any background
+const ImVec4    kFrontCuText{0.92f, 0.30f, 0.28f, 1.0f};
+const ImVec4    kBackCuText{0.35f, 0.55f, 1.00f, 1.0f};
 /// Screen-space helper bound to one frame: projection + canvas origin + clip.
 struct Painter {
     ImDrawList*          dl;
@@ -66,6 +74,32 @@ struct Painter {
         if (w >= 3.0f) {  // caps only matter once the width is visible
             dl->AddCircleFilled(pa, w * 0.5f, col);
             dl->AddCircleFilled(pb, w * 0.5f, col);
+        }
+    }
+
+    /// One track polyline: a single joined thick polyline + round end caps
+    /// (one draw per polyline, so translucency does not double at vertices).
+    void polyline(const std::vector<Point>& pts, Coord width, ImU32 col, std::vector<ImVec2>& scratch) const {
+        if (pts.size() < 2) return;
+        const float w = std::max(1.0f, px(width));
+        scratch.clear();
+        ImVec2 lo{FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX};
+        for (const Point& p : pts) {
+            const ImVec2 q = pt(p);
+            if (!scratch.empty() && q.x == scratch.back().x && q.y == scratch.back().y) continue;
+            scratch.push_back(q);
+            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y)};
+            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y)};
+        }
+        if (!visible(lo, hi, w)) return;
+        if (scratch.size() == 1) {
+            dl->AddCircleFilled(scratch.front(), w * 0.5f, col);
+            return;
+        }
+        dl->AddPolyline(scratch.data(), static_cast<int>(scratch.size()), col, ImDrawFlags_None, w);
+        if (w >= 3.0f) {  // caps only matter once the width is visible
+            dl->AddCircleFilled(scratch.front(), w * 0.5f, col);
+            dl->AddCircleFilled(scratch.back(), w * 0.5f, col);
         }
     }
 
@@ -124,6 +158,7 @@ void BoardCanvas::refresh_cache(const GuiState& s) {
     cached_generation_ = s.result_generation;
     pour_rects_ = exporter::FabricationExporter::pour_rectangles(s.pour_result.raster);
     airwires_ = ratsnest(s.placed_board, s.unrouted_nets);
+    conflict_points_ = router_conflict_points(s.routing_result);
     fit_pending_ = true;  // a new board: show all of it
 }
 
@@ -132,11 +167,26 @@ void BoardCanvas::draw(const GuiState& s) {
     const placer::PlacedBoard& pb = s.placed_board;
 
     // -- Toolbar --------------------------------------------------------------
+    // Copper layers first, colour-keyed like the tracks they toggle. F.Cu is
+    // greyed out on a 1-layer board (there is no top copper to show).
+    const bool two_layers = s.board_layer_count == 2;
     if (ImGui::Button("Fit to Window")) fit_pending_ = true;
     ImGui::SameLine();
-    ImGui::Checkbox("F.Cu", &layers_.front_copper);
+    ImGui::BeginDisabled(!two_layers);
+    ImGui::PushStyleColor(ImGuiCol_Text, kFrontCuText);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, kFrontCuText);
+    ImGui::Checkbox("F.Cu (Top)", &layers_.front_copper);
+    ImGui::PopStyleColor(2);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip(two_layers ? "Top copper (red, translucent): crossings with B.Cu show purple"
+                                     : "1-layer board: no top copper");
     ImGui::SameLine();
-    ImGui::Checkbox("B.Cu", &layers_.back_copper);
+    ImGui::PushStyleColor(ImGuiCol_Text, kBackCuText);
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, kBackCuText);
+    ImGui::Checkbox("B.Cu (Bottom)", &layers_.back_copper);
+    ImGui::PopStyleColor(2);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Bottom copper (blue)");
     ImGui::SameLine();
     ImGui::Checkbox("Pour", &layers_.pour);
     ImGui::SameLine();
@@ -145,9 +195,34 @@ void BoardCanvas::draw(const GuiState& s) {
     ImGui::Checkbox("Silk", &layers_.silkscreen);
     ImGui::SameLine();
     ImGui::Checkbox("Airwires", &layers_.ratsnest);
+    ImGui::SameLine();
+    ImGui::Checkbox("DRC", &layers_.drc_markers);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Markers: magenta = DRC violation, orange = unconnected pin, yellow = router conflict");
+    // Status of the last result, on its own line under the toggles.
+    bool status = false;
+    const auto sep = [&] {
+        if (status) ImGui::SameLine(0.0f, 16.0f);
+        status = true;
+    };
     if (!airwires_.empty()) {
-        ImGui::SameLine();
+        sep();
         ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.35f, 1.0f), "%zu unrouted net(s)", s.unrouted_nets.size());
+    }
+    if (s.drc_ran) {
+        sep();
+        const router::DrcReport& d = s.drc_report;
+        if (d.passed())
+            ImGui::TextColored(ImVec4(0.30f, 0.80f, 0.35f, 1.0f), "DRC OK (%zu/%zu nets connected)",
+                               d.connected_net_count, d.net_count);
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 1.0f, 1.0f), "DRC: %zu violation(s), %zu unconnected pin(s)",
+                               d.violations.size(), d.unconnected_pins.size());
+    }
+    if (s.routing_result.conflict_cells > 0) {
+        sep();
+        ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.2f, 1.0f), "%zu router conflict cell(s)",
+                           s.routing_result.conflict_cells);
     }
 
     // -- Canvas child: no scrolling, wheel kept for zoom -----------------------------
@@ -203,7 +278,8 @@ void BoardCanvas::draw(const GuiState& s) {
 
     // Copper tracks: B.Cu first, F.Cu on top (layer convention as the exporters).
     const Coord tw = s.board_rules.track_width > 0 ? s.board_rules.track_width : 250'000;
-    const bool two = s.board_layer_count == 2;
+    const bool two = two_layers;
+    std::vector<ImVec2> scratch;  // reused per polyline: no per-frame allocation churn
     for (const int pass : {1, 0}) {
         const bool front = pass == 0;
         if (front ? (!two || !layers_.front_copper) : !layers_.back_copper) continue;
@@ -211,8 +287,7 @@ void BoardCanvas::draw(const GuiState& s) {
             for (const router::TrackPolyline& t : p.tracks) {
                 const bool is_front = two && t.layer.index() == 0;
                 if (is_front != front) continue;
-                for (std::size_t k = 0; k + 1 < t.points.size(); ++k)
-                    g.track(t.points[k], t.points[k + 1], tw, front ? kFrontCu : kBackCu);
+                g.polyline(t.points, tw, front ? kFrontCu : kBackCu, scratch);
             }
     }
 
@@ -278,6 +353,51 @@ void BoardCanvas::draw(const GuiState& s) {
             const ImVec2 a = g.pt(w[0]), b = g.pt(w[1]);
             if (g.visible(a, b)) dl->AddLine(a, b, kAirwire, 1.2f);
         }
+
+    // DRC and router-conflict markers: fixed screen size, dark halo for
+    // contrast on copper, pour and substrate alike. The hovered one (if any)
+    // shows its diagnostic line as a tooltip.
+    if (layers_.drc_markers) {
+        const ImVec2 mouse = io.MousePos;
+        const std::string* tip = nullptr;
+        float tip_d2 = 14.0f * 14.0f;
+        const auto hover_check = [&](ImVec2 c, const std::string* text) {
+            const float dx = mouse.x - c.x, dy = mouse.y - c.y;
+            if (hovered && dx * dx + dy * dy < tip_d2) {
+                tip_d2 = dx * dx + dy * dy;
+                tip = text;
+            }
+        };
+        static const std::string kConflictTip =
+            "Router conflict: two nets share this routing-grid node (unresolved congestion)";
+        for (const Point p : conflict_points_) {
+            const ImVec2 c = g.pt(p);
+            if (!g.visible(c, c, 8.0f)) continue;
+            const ImVec2 d[4] = {{c.x, c.y - 7.0f}, {c.x + 7.0f, c.y}, {c.x, c.y + 7.0f}, {c.x - 7.0f, c.y}};
+            dl->AddPolyline(d, 4, kMarkShadow, ImDrawFlags_Closed, 4.0f);
+            dl->AddPolyline(d, 4, kConflict, ImDrawFlags_Closed, 2.0f);
+            hover_check(c, &kConflictTip);
+        }
+        if (s.drc_ran) {
+            for (const router::UnconnectedPin& u : s.drc_report.unconnected_pins) {
+                const ImVec2 c = g.pt(u.position);
+                if (!g.visible(c, c, 12.0f)) continue;
+                dl->AddCircle(c, 11.0f, kMarkShadow, 0, 4.5f);
+                dl->AddCircle(c, 11.0f, kOpenPin, 0, 2.5f);
+                hover_check(c, &u.message);
+            }
+            for (const router::DrcViolation& v : s.drc_report.violations) {
+                const ImVec2 c = g.pt(v.location);
+                if (!g.visible(c, c, 12.0f)) continue;
+                dl->AddCircle(c, 10.0f, kMarkShadow, 0, 4.5f);
+                dl->AddCircle(c, 10.0f, kDrcMark, 0, 2.5f);
+                dl->AddLine({c.x - 6.0f, c.y - 6.0f}, {c.x + 6.0f, c.y + 6.0f}, kDrcMark, 2.0f);
+                dl->AddLine({c.x - 6.0f, c.y + 6.0f}, {c.x + 6.0f, c.y - 6.0f}, kDrcMark, 2.0f);
+                hover_check(c, &v.message);
+            }
+        }
+        if (tip != nullptr) ImGui::SetTooltip("%s", tip->c_str());
+    }
 
     // Cursor read-out in board mm (y up, origin lower-left, as in the exporters).
     if (hovered) {
