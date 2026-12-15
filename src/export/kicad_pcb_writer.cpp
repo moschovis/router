@@ -28,8 +28,12 @@ namespace {
 /// net-name → KiCad net id table.
 class Emitter {
 public:
-    Emitter(const placer::PlacedBoard& placed, const footprint::DesignRules& rules, int copper_layers)
-        : placed_(placed), rules_(rules), copper_layers_(copper_layers) {}
+    Emitter(const placer::PlacedBoard& placed, const footprint::DesignRules& rules, int copper_layers,
+            const plane::GroundPourResult& pour)
+        : placed_(placed), rules_(rules), copper_layers_(copper_layers) {
+        for (const plane::ThermalReliefPad& t : pour.thermal_pads)
+            if (t.solid) solid_pads_.emplace(t.component_ref, std::to_string(t.pin_number));
+    }
 
     std::string out;
 
@@ -75,6 +79,11 @@ public:
     [[nodiscard]] std::string pad_net_by_name(const std::string& name) const {
         const int id = net_id(name);
         return id < 0 ? std::string{} : " (net " + std::to_string(id) + " " + KiCadPcbWriter::quote(name) + ")";
+    }
+
+    /// Solid zone connection of a GND pad without room for a thermal relief.
+    [[nodiscard]] std::string zone_connection(const std::string& ref, const std::string& pin) const {
+        return solid_pads_.contains({ref, pin}) ? " (zone_connect 2)" : "";
     }
 
     // -- Graphics -------------------------------------------------------------
@@ -125,7 +134,7 @@ public:
                     net = pad_net(it->second);
                 out += "    (pad " + KiCadPcbWriter::quote(num) + " smd rect" + at + " (size " + mm(pd.width_nm) + " " +
                        mm(pd.height_nm) + ") (layers \"" + side + ".Cu\" \"" + side + ".Paste\" \"" + side +
-                       ".Mask\")" + net + ")\n";
+                       ".Mask\")" + net + zone_connection(c.component.ref, num) + ")\n";
                 continue;
             }
             if (!pd.plated) {
@@ -141,7 +150,7 @@ public:
                 net = pad_net(it->second);
             out += "    (pad " + KiCadPcbWriter::quote(num) + " thru_hole " + (pd.is_pin1_square ? "rect" : "circle") +
                    at + " (size " + mm(s) + " " + mm(s) + ") (drill " + mm(pd.drill) +
-                   ") (layers \"*.Cu\" \"*.Mask\")" + net + ")\n";
+                   ") (layers \"*.Cu\" \"*.Mask\")" + net + zone_connection(c.component.ref, num) + ")\n";
         }
         out += "  )\n";
     }
@@ -188,6 +197,27 @@ public:
     }
 
     // -- Copper ---------------------------------------------------------------
+    /// @brief Cuts the segment a–b wherever another track of the net ends on
+    ///        it. KiCad joins tracks at their ends: a branch that starts in the
+    ///        middle of a segment is reported as dangling, and "Cleanup Tracks"
+    ///        would delete it. O(points of the path · log).
+    /// @return a, the junctions in order, b.
+    [[nodiscard]] static std::vector<Point> split_at_junctions(const router::RoutePath& p, LayerId layer, Point a, Point b) {
+        std::vector<Point> stops{a, b};
+        const auto add = [&](Point q) {
+            if (q == a || q == b || !Box::from_corners(a, b).contains(q)) return;
+            const Wide cross = Wide{b.x - a.x} * (q.y - a.y) - Wide{b.y - a.y} * (q.x - a.x);
+            if (cross == 0) stops.push_back(q);
+        };
+        for (const router::TrackPolyline& t : p.tracks)
+            if (t.layer == layer)
+                for (const Point q : t.points) add(q);
+        for (const Point v : p.vias) add(v);
+        std::ranges::sort(stops, {}, [&](Point q) { return dist2(a, q); });
+        stops.erase(std::ranges::unique(stops).begin(), stops.end());
+        return stops;
+    }
+
     /// @return false for an unknown net or an unsupported layer.
     bool route(const router::RoutePath& p, int layers) {
         const int id = net_id(p.net_name);
@@ -199,7 +229,9 @@ public:
             const std::string tail = ") (width " + mm(rules_.track_width) + ") (layer \"" + std::string{*lname} + "\")" + net;
             for (std::size_t k = 0; k + 1 < t.points.size(); ++k) {
                 if (t.points[k] == t.points[k + 1]) continue;  // zero-length segments are rejected by KiCad's DRC
-                out += "  (segment (start " + abs_xy(t.points[k]) + ") (end " + abs_xy(t.points[k + 1]) + tail;
+                const std::vector<Point> stops = split_at_junctions(p, t.layer, t.points[k], t.points[k + 1]);
+                for (std::size_t s = 0; s + 1 < stops.size(); ++s)
+                    out += "  (segment (start " + abs_xy(stops[s]) + ") (end " + abs_xy(stops[s + 1]) + tail;
             }
         }
         for (const Point v : p.vias)
@@ -259,6 +291,7 @@ public:
 private:
     const placer::PlacedBoard&           placed_;
     const footprint::DesignRules&        rules_;
+    std::set<std::pair<std::string, std::string>> solid_pads_;  ///< (ref, pad) joined solidly to the pour
     int                                  copper_layers_ = 2;  ///< 1 or 2: SMD lands go to B.* or F.*
     std::vector<std::string>             names_;    // spice NetId → emitted name
     std::unordered_map<std::string, int> by_name_;  // emitted name → KiCad id
@@ -306,7 +339,7 @@ std::optional<std::string> KiCadPcbWriter::render(const placer::PlacedBoard& pla
         }
         if (layers != 1 && layers != 2) return std::nullopt;
 
-        Emitter e{placed, rules, layers};
+        Emitter e{placed, rules, layers, pour};
         std::string& o = e.out;
         o += "(kicad_pcb (version 20221018) (generator \"junior_circuits\")\n";
         o += "  (general (thickness " + format_mm6(kKiCadBoardThicknessNm) + "))\n";

@@ -415,6 +415,29 @@ void test_parity() {
 // ---------------------------------------------------------------------------
 // 3. Single-sided copper and jumper graphics (LabDIY)
 // ---------------------------------------------------------------------------
+/// A branch from the middle of a track: the track is cut there, so that both
+/// meet at segment ends, and nothing else changes.
+void test_junctions() {
+    const FabBoard& b = fab();
+    pcb::router::RoutePath path;
+    path.net_name = b.placed.net_names.front();
+    const pcb::LayerId bottom = pcb::LayerId::from_index(1), top = pcb::LayerId::from_index(0);
+    const Coord mm = 1'000'000;
+    path.tracks.push_back({bottom, {{0, 0}, {10 * mm, 10 * mm}}});
+    path.tracks.push_back({bottom, {{7 * mm, 7 * mm}, {9 * mm, 7 * mm}}});
+    path.tracks.push_back({bottom, {{3 * mm, 3 * mm}, {3 * mm, 0}}});
+    path.tracks.push_back({top, {{5 * mm, 5 * mm}, {5 * mm, 0}}});  // other layer: no junction
+    const auto root = parse(KiCadPcbWriter::render(b.placed, {path}, kFab, {}, {}, 2).value_or(""));
+    CHECK(root.has_value());
+    if (!root) return;
+    std::set<std::pair<Point, Point>> got;
+    for (const Node* s : root->children("segment")) got.emplace(xy(s->child("start")), xy(s->child("end")));
+    const auto at = [&](Coord x, Coord y) { return to_kicad({x * mm, y * mm}, b.placed.height_nm); };
+    const std::set<std::pair<Point, Point>> want{{at(0, 0), at(3, 3)},  {at(3, 3), at(7, 7)}, {at(7, 7), at(10, 10)},
+                                                 {at(7, 7), at(9, 7)}, {at(3, 3), at(3, 0)}, {at(5, 5), at(5, 0)}};
+    CHECK(got == want);
+}
+
 void test_single_sided() {
     const LabBoard& b = lab();
     CHECK(b.routed.success && !b.routed.jumpers.empty());
@@ -427,7 +450,7 @@ void test_single_sided() {
         for (const auto& t : p.tracks)
             for (std::size_t k = 0; k + 1 < t.points.size(); ++k) expected += t.points[k] != t.points[k + 1] ? 1 : 0;
     const auto segs = root->children("segment");
-    CHECK(segs.size() == expected && expected > 0);
+    CHECK(segs.size() >= expected && expected > 0);  // more where a branch cuts a segment
     for (const Node* s : segs) {
         CHECK(str(s->child("layer")) == "B.Cu");
         CHECK(str(s->child("width")) == "0.800000");
@@ -588,6 +611,7 @@ void test_round_trip() {
 int main() {
     test_grammar();
     test_parity();
+    test_junctions();
     test_single_sided();
     test_zone();
     test_round_trip();

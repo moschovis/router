@@ -24,6 +24,10 @@
 //     `thermal_spoke_width` (0.5 / 0.3 mm) on the cardinal axes. Four spokes
 //     of width w carry 4·w mm-wide current paths — plenty for signal ground —
 //     while cutting the thermal path by roughly (pad perimeter)/(4·w).
+//     A pad hemmed in by foreign tracks may have room for fewer than two
+//     spokes. One thin spoke is a weak joint (KiCad: "starved thermal"), so
+//     such a pad is joined solidly instead; the same tracks that block the
+//     spokes also keep most of the plane, and so its heat sinking, away.
 //   * No floating copper. A fragment of pour not connected to ground is an
 //     antenna (it couples noise capacitively and has no defined potential);
 //     it is removed ("island pruning"). Fragments below `min_island_area`
@@ -78,6 +82,7 @@ struct ThermalSpoke {
     Point2D<std::int64_t> end_nm{};    ///< inside the first pour square past the gap (nm)
     std::int64_t          width_nm = 0;  ///< = rules.thermal_spoke_width
     int                   angle_deg = 0;  ///< 0, 90, 180 or 270 (CCW from +x)
+    bool                  firm = true;    ///< lands on pour at least as wide and deep as the spoke itself
 };
 
 /// @brief Thermal relief of one GND pad: annular gap + surviving spokes.
@@ -91,7 +96,13 @@ struct ThermalReliefPad {
     std::int64_t              spoke_width_nm = 0;
     std::vector<ThermalSpoke> spokes;  ///< ≤ 4; a spoke is omitted if it would violate a clearance
                                        ///< or does not reach any kept pour
+    bool solid = false;  ///< fewer than kMinThermalSpokes firm spokes fit: no relief, the pour runs onto the pad
 };
+
+/// Firm spokes a relief needs (KiCad's default count); a pad with fewer gets no
+/// relief. A spoke ending on a sliver of pour does not count: KiCad removes
+/// such slivers on a refill, and they carry little current or heat anyway.
+inline constexpr std::size_t kMinThermalSpokes = 2;
 
 /// @brief Pour options.
 struct PourConfig {
@@ -140,7 +151,7 @@ struct GroundPourResult {
     bool                          has_ground_net = false;
     std::int64_t                  ground_net_id = -1;
     std::string                   ground_net_name;
-    int                           thermal_pad_count = 0;  ///< GND pads with ≥ 1 spoke
+    int                           thermal_pad_count = 0;  ///< GND pads with ≥ 1 spoke (solid pads not counted)
     std::vector<ThermalReliefPad> thermal_pads;           ///< every GND pad on the pour layer
     int                           disconnected_gnd_pad_count = 0;
     std::vector<std::string>      disconnected_gnd_pad_names;  ///< "U1-4": no path to kept pour

@@ -259,6 +259,20 @@ void test_thermal_geometry() {
         CHECK((a2 == std::set<int>{90, 180, 270}));
     }
 
+    // Foreign pads on three sides leave one spoke, which is too few: the pad
+    // is joined solidly on the open side, and the others keep their clearance.
+    Board b4 = make_board(20, 20);
+    add_round(b4, "J1", c, b4.add_net("GND"));
+    const auto sig = b4.add_net("SIG");
+    const std::vector<Point> fence{{c.x + 2'540'000, c.y}, {c.x - 2'540'000, c.y}, {c.x, c.y + 2'540'000}};
+    for (std::size_t i = 0; i < fence.size(); ++i) add_round(b4, "R" + std::to_string(i + 1), fence[i], sig);
+    const GroundPourResult r4 = GroundPourEngine::generate(b4, kLab);
+    CHECK(r4.thermal_pads.size() == 1 && r4.disconnected_gnd_pad_count == 0 && r4.thermal_pad_count == 0);
+    CHECK(!r4.thermal_pads.empty() && r4.thermal_pads.front().solid && r4.thermal_pads.front().spokes.empty());
+    CHECK(filled_at(r4, c) && filled_at(r4, {c.x, c.y - 1'270'000}));  // pad centre and its former gap
+    for (const Point p : fence) CHECK(fill_margin(r4, capsule(p, p, 900'000), kLab.pour_clearance) > 0);
+    CHECK(!r2.thermal_pads.empty() && !r2.thermal_pads.front().solid);
+
     // Reliefs disabled: no spokes, the pad still connects solidly.
     PourConfig solid;
     solid.generate_thermal_reliefs = false;
@@ -380,6 +394,8 @@ void test_amplifier() {
     CHECK(gnd_pads >= 4 && r.thermal_pads.size() == gnd_pads);  // every GND pin gets a relief (gap)
     CHECK(r.disconnected_gnd_pad_count == 0);
     CHECK(r.thermal_pad_count >= static_cast<int>(gnd_pads) - 2);
+    // No starved relief: two spokes at least, or a solid joint.
+    for (const auto& t : r.thermal_pads) CHECK(t.solid ? t.spokes.empty() : std::ranges::count_if(t.spokes, &pcb::plane::ThermalSpoke::firm) >= 2);
     // Every relief is geometrically valid, and every missing spoke is
     // justified: no pour square on that axis within the spoke's reach (the
     // pad is fenced in by signal copper, e.g. C2-2 enclosed by VCC tracks;
@@ -409,6 +425,8 @@ void test_amplifier() {
         const Disk d = std::get<Disk>(p.shape);
         const PourCutout shape = capsule(d.center, d.center, d.radius);
         const bool is_gnd = p.net.valid() && static_cast<std::int64_t>(p.net.index()) == r.ground_net_id;
+        const bool solid = std::ranges::any_of(r.thermal_pads, [&](const auto& t) { return t.solid && t.center_nm == d.center; });
+        if (is_gnd && solid) continue;  // no gap to measure
         if (is_gnd) gap = std::min(gap, fill_margin(r, shape, kLab.thermal_gap));
         else if (!p.net.valid()) ko = std::min(ko, fill_margin(r, shape, kLab.pour_clearance));
         else {

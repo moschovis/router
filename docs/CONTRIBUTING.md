@@ -135,6 +135,10 @@ Phase-specific topics that must be documented this way:
     references, values) and why references come first;
   - what happens to a label without room (F.Fab in KiCad, not in the Gerber);
   - why vias are not obstacles (tented).
+- **Clean KiCad DRC (ground pour, junctions):**
+  - why a GND pad with fewer than two spokes is joined solidly, and how the
+    `.kicad_pcb` keeps that after a zone refill;
+  - why segments are cut at branches of their net.
 
 ### 3. Zero warnings, all tests passing
 

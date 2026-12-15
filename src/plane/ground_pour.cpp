@@ -22,7 +22,9 @@
 //      node's centre, so it overlaps a fill square by half a cell (a
 //      guaranteed copper joint). The spoke rectangle is then checked against
 //      every exact non-gap cutout with keep-away + width/2 and against the
-//      boundary; a failing spoke is omitted, the other three stay.
+//      boundary; a failing spoke is omitted, the other three stay. If some
+//      pads end up with fewer than kMinThermalSpokes firm ones, the pour is
+//      generated once more with those pads joined solidly (no gap).
 //   5. Components: 4-connected BFS over filled nodes (two squares sharing an
 //      edge are one piece of copper; diagonal neighbours touch in a single
 //      point only and are NOT a connection). O(N).
@@ -43,6 +45,7 @@
 #include <charconv>
 #include <cmath>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -138,6 +141,12 @@ struct Dsu {
 
 struct Seg { Point a, b; std::size_t poly; };
 
+/// @brief The algorithm of the file header for a given set of solid pads.
+/// @param solid Indices (among the GND pads, in board order) without relief.
+[[nodiscard]] GroundPourResult pour(const Board& board, std::span<const router::RoutePath> tracks,
+                                    const footprint::DesignRules& rules, const PourConfig& config,
+                                    const std::set<std::size_t>& solid);
+
 }  // namespace
 
 double PourCutout::distance(Point p) const noexcept {
@@ -153,6 +162,19 @@ GroundPourResult GroundPourEngine::generate(const Board& board, const footprint:
 GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const router::RoutePath> tracks,
                                             const footprint::DesignRules& rules, const PourConfig& config) {
     if (config.grid_step_nm <= 0) throw std::invalid_argument("GroundPourEngine: grid step must be positive");
+    GroundPourResult out = pour(board, tracks, rules, config, {});
+    std::set<std::size_t> starved;
+    for (std::size_t g = 0; g < out.thermal_pads.size(); ++g)
+        if (static_cast<std::size_t>(std::ranges::count_if(out.thermal_pads[g].spokes, &ThermalSpoke::firm)) < kMinThermalSpokes)
+            starved.insert(g);
+    return starved.empty() ? out : pour(board, tracks, rules, config, starved);
+}
+
+namespace {
+
+GroundPourResult pour(const Board& board, std::span<const router::RoutePath> tracks,
+                      const footprint::DesignRules& rules, const PourConfig& config,
+                      const std::set<std::size_t>& solid) {
     GroundPourResult out;
     // 1. Ground net.
     const std::optional<NetId> gnd = ground_net(board, config);
@@ -164,6 +186,7 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
     const LayerId layer{0};  // single-sided: the pour lies on B.Cu, the board's only copper layer
     const Coord half_w = (rules.track_width + 1) / 2;  // rounded up: never under-estimate copper
     const bool reliefs = config.generate_thermal_reliefs;
+    const auto has_relief = [&](std::size_t g) { return reliefs && !solid.contains(g); };
 
     // 2. Cutouts and GND copper.
     std::vector<const Pad*> gnd_pads;
@@ -173,7 +196,7 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
         if (keepout) out.cutouts.push_back(from_pad(p, CutoutKind::Keepout, rules.pour_clearance));
         else if (p.net == *gnd) {
             gnd_pads.push_back(&p);
-            if (reliefs) out.cutouts.push_back(from_pad(p, CutoutKind::ThermalGap, rules.thermal_gap));
+            if (has_relief(gnd_pads.size() - 1)) out.cutouts.push_back(from_pad(p, CutoutKind::ThermalGap, rules.thermal_gap));
         } else out.cutouts.push_back(from_pad(p, CutoutKind::Pad, rules.pour_clearance));
     }
     std::vector<Seg> gnd_segs;
@@ -239,7 +262,8 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
     struct PendingSpoke { std::size_t pad; ThermalSpoke spoke; std::size_t node; };
     std::vector<PendingSpoke> spokes;
     const Coord spoke_half = (rules.thermal_spoke_width + 1) / 2;
-    for (std::size_t g = 0; g < gnd_pads.size() && reliefs; ++g) {
+    for (std::size_t g = 0; g < gnd_pads.size(); ++g) {
+        if (!has_relief(g)) continue;
         const Pad& p = *gnd_pads[g];
         const Point c = p.position;
         const Disk* disk = std::get_if<Disk>(&p.shape);
@@ -279,7 +303,12 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
             }
             if (!ok) continue;  // this spoke would violate a clearance: omit it, keep the others
             const int i = horiz ? hit->first : perp, j = horiz ? perp : hit->first;
-            spokes.push_back({g, ThermalSpoke{start, end, rules.thermal_spoke_width, 90 * k}, idx(i, j)});
+            // Firm: a patch of pour one spoke wide and deep behind the landing node.
+            bool firm = true;
+            const int side = static_cast<int>(ceil_div(spoke_half, s)), deep = static_cast<int>(ceil_div(rules.thermal_spoke_width, s));
+            for (int u = 0; u <= deep; ++u)
+                for (int v = -side; v <= side; ++v) firm = firm && R.at(i + dx * u + dy * v, j + dy * u + dx * v);
+            spokes.push_back({g, ThermalSpoke{start, end, rules.thermal_spoke_width, 90 * k, firm}, idx(i, j)});
         }
     }
 
@@ -314,8 +343,8 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
     const auto connect = [&](Dsu& d) {
         for (const PendingSpoke& sp : spokes)
             if (alive[static_cast<std::size_t>(comp[sp.node])]) d.unite(C + sp.pad, static_cast<std::size_t>(comp[sp.node]));
-        if (!reliefs)  // solid connection: fill squares centred inside the pad copper
-            for (std::size_t g = 0; g < G; ++g) {
+        for (std::size_t g = 0; g < G; ++g)
+            if (!has_relief(g)) {  // solid connection: fill squares centred inside the pad copper
                 const PourCutout pc = from_pad(*gnd_pads[g], CutoutKind::Pad, 0);
                 int i0, i1, j0, j1;
                 node_range(shape_bbox(pc).inflated(s), i0, i1, j0, j1);
@@ -385,6 +414,7 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
         t.pad_diameter_nm = std::max(pb.width(), pb.height());
         t.gap_nm = rules.thermal_gap;
         t.spoke_width_nm = rules.thermal_spoke_width;
+        t.solid = !has_relief(g);
         for (const PendingSpoke& sp : spokes)
             if (sp.pad == g && alive[static_cast<std::size_t>(comp[sp.node])]) t.spokes.push_back(sp.spoke);
         if (!t.spokes.empty()) ++out.thermal_pad_count;
@@ -394,5 +424,7 @@ GroundPourResult GroundPourEngine::generate(const Board& board, std::span<const 
     out.disconnected_gnd_pad_count = static_cast<int>(out.disconnected_gnd_pad_names.size());
     return out;
 }
+
+}  // namespace
 
 }  // namespace pcb::plane

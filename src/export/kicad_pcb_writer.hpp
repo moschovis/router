@@ -91,6 +91,10 @@
 //     holes (a hole shared by two jumpers is emitted once), the wire drawn
 //     on F.Fab from pad1 to pad2 and between the pads on F.SilkS, and the ref
 //     as its reference.
+//   * Junctions: a segment is cut where a branch of its net meets it, because
+//     KiCad joins tracks at their ends only.
+//   * GND pads without room for two thermal spokes (ThermalReliefPad::solid)
+//     carry (zone_connect 2), so a zone refill also joins them solidly.
 //   * Ground zone: the outline is the pour boundary (board inset by
 //     edge_clearance); the fill is the pour raster decomposed exactly into
 //     rectangles (FabricationExporter::pour_rectangles) plus one rectangle
