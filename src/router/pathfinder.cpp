@@ -128,6 +128,7 @@ RouteResult PathFinder::run() {
     // Iteration 1: όλα τα nets.
     for (std::size_t i = 0; i < tasks.size(); ++i)
         if (route_net(tasks[i], res.routes[i])) occ_.add(res.routes[i], +1);
+        else if (opt_.stop_if_unroutable) break;
     it.rerouted = tasks.size();
     res.iterations = 1;
 
@@ -141,7 +142,9 @@ RouteResult PathFinder::run() {
         it.expanded = expanded_;
         it.ms = std::chrono::duration<double, std::milli>(Clock::now() - t_iter).count();
         res.trace.push_back(it);
-        if (res.conflicts == 0 || res.iterations >= opt_.max_iterations) break;
+        const bool hopeless = opt_.stop_if_unroutable &&
+                              std::ranges::any_of(res.routes, [](const NetRoute& r) { return !r.routed; });
+        if (res.conflicts == 0 || hopeless || res.iterations >= opt_.max_iterations) break;
         t_iter = Clock::now();
         it = IterationStats{};
         expanded_ = 0;
@@ -159,11 +162,12 @@ RouteResult PathFinder::run() {
         astar_.set_congestion(occ_.track_halo(), occ_.via_halo(), present);
         ++res.iterations;
 
-        // Rip-up & reroute μόνο των nets με conflict (και όσων δεν βρήκαν διαδρομή).
+        // Rip-up & reroute μόνο των nets με conflict. Όσα δεν βρήκαν διαδρομή
+        // δεν θα βρουν ούτε τώρα (βλ. header).
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             NetRoute& r = res.routes[i];
-            if (r.routed && occ_.conflicts(r) == 0) continue;
-            if (r.routed) occ_.add(r, -1);
+            if (!r.routed || occ_.conflicts(r) == 0) continue;
+            occ_.add(r, -1);
             if (route_net(tasks[i], r)) occ_.add(r, +1);
             ++it.rerouted;
         }

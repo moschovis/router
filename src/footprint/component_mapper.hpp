@@ -43,11 +43,14 @@
 //     1 RG, 2 -IN, 3 +IN, 4 -Vs, 5 REF, 6 OUT, 7 +Vs, 8 RG
 //   Drawn with an op-amp symbol they have no RG and REF pins; the mapper then
 //   warns that the gain is fixed at its minimum and that REF floats.
+//   AD8220/8221/8226/8227 have their own pinout (SOIC-8 / MSOP parts):
+//     1 -IN, 2 RG, 3 RG, 4 +IN, 5 -Vs, 6 REF, 7 OUT, 8 +Vs
 //
 // Parts recognised by number (Phase 6C, spice/part_names.hpp)
 //   Their pins are bound by role name (several spellings each):
 //     555 timers (DIP-8), PC817 (DIP-4) and 4N25 (DIP-6) optocouplers,
 //     78xx / 79xx / LM317-type regulators (TO-220; 78Lxx / 79Lxx TO-92),
+//     LM386 (DIP-8; LTspice's SpiceOrder is not its pad numbering),
 //     LM311 (DIP-8), LM393 (dual op-amp pinout), LM339 (its own quad pinout).
 //   Any other IC is bound by pad number: numeric pin names, else the .asy
 //   SpiceOrder values, else the pin position, on the smallest DIP that fits.

@@ -186,17 +186,21 @@ boards/     sample boards
 
 - **Board outline:** a single outline polygon is supported (holes/cutouts inside the board are not
   yet keepouts).
-- **Pad shapes:** polygon and rotated pads are approximated by their bounding box, which is
-  conservative.
-- **Layers and rules:** two-layer boards are the tested case. There is one set of rules per board;
-  per-net classes (wider power tracks) aren't supported yet.
-- **Real boards:** speed on large, dense boards hasn't been measured. More real boards in
-  `boards/` would help.
+- **Pad shapes:** polygon and rotated pads are approximated by their convex hull or, where it fits
+  well, by their bounding box; both are conservative.
+- **Layers and rules:** two-layer boards are the tested case. Net classes set the
+  track width per net, but the whole board is spaced for the strictest class. If that does not
+  fit, the default width and clearance are used and a warning is printed.
+- **Copper text and graphics:** KiCad does not export them to the DSN, so the router can cross them.
+- **Real boards:** eight 2-layer demo boards of KiCad 10 were stripped and rerouted. Seven came back
+  complete with no new errors in KiCad's DRC (up to 110 nets; seconds for most, minutes for the
+  largest). The fine-pitch USB hub (StickHub) still ends with conflicts.
 
 ## Roadmap
 
-- [ ] Confirm KiCad round-trip on real projects
-- [ ] Per-net-class widths and clearances
+- [x] Confirm KiCad round-trip on real projects
+- [x] Per-net-class track widths
+- [ ] Per-net-class clearances (now: the strictest one for the whole board)
 - [x] Board-edge keepout (polygon outlines, 0.5 mm default) with DRC check
 - [ ] Polygon pads and board cutouts
 - [ ] Parallel net routing (the search state is already per-thread ready)

@@ -71,6 +71,21 @@ std::vector<std::uint8_t> keepout_mask(const GridTransform& xf, Wide w, Wide h,
     return mask;
 }
 
+/// @return true if q lies inside the polygon (even-odd rule) or closer than m
+///         to it. One vertex = a point, two = a line. O(E).
+bool near_polygon(const std::vector<Point>& poly, Point q, Coord m) noexcept {
+    const double m2 = double(m) * double(m);
+    bool inside = false;
+    for (std::size_t i = 0; i < poly.size(); ++i) {
+        const Point a = poly[i], b = poly[(i + 1) % poly.size()];
+        if (seg_dist2(double(q.x), double(q.y), a, b) < m2) return true;
+        if ((a.y <= q.y) != (b.y <= q.y) &&
+            double(q.x) < double(a.x) + double(q.y - a.y) * double(b.x - a.x) / double(b.y - a.y))
+            inside = !inside;
+    }
+    return inside;
+}
+
 /// @brief Intersects an index range with the grid bounds.
 CellRange clamp(CellRange r, const Grid3D& g) noexcept {
     r.x0 = std::max<Wide>(r.x0, 0);
@@ -103,9 +118,33 @@ void mark(GridCell& c, NetId net, bool core, bool through) noexcept {
 ///        superset of the true round-cornered dilation). Circles: radius
 ///        r + e (+ chord margin when e > 0), scanned row by row with the exact
 ///        integer span |dx| ≤ ⌊√(R² − dy²)⌋. O(area / step²).
+///        Pads with an outline use that instead of the rectangle: every node
+///        within e + radius of the convex polygon (+ the chord margin, for
+///        the rounded corners).
 template <typename Fn>
-void for_each_covered(const GridTransform& xf, const Grid3D& g, const PadShape& shape,
+void for_each_covered(const GridTransform& xf, const Grid3D& g, const Pad& pad,
                       Coord e, Fn&& fn) {
+    const PadShape& shape = pad.shape;
+    if (const std::vector<Point>& hull = pad.outline.hull; hull.size() >= 3) {
+        const Coord r0 = pad.outline.radius + e;
+        const Coord R = r0 + (e > 0 ? GridBuilder::chord_margin(r0, xf.step()) : 0);
+        const double R2 = static_cast<double>(R) * static_cast<double>(R);
+        Box bb{hull[0], hull[0]};
+        for (const Point& p : hull) bb = bb.united(Box{p, p});
+        const CellRange r = GridBuilder::cover(xf, g, bb, R);
+        for (Wide y = r.y0; y <= r.y1; ++y)
+            for (Wide x = r.x0; x <= r.x1; ++x) {
+                const Point q{xf.to_nm_x(x), xf.to_nm_y(y)};
+                bool inside = true, near = false;
+                for (std::size_t i = 0; i < hull.size() && !near; ++i) {
+                    const Point a = hull[i], b = hull[(i + 1) % hull.size()];
+                    if (Wide{b.x - a.x} * (q.y - a.y) - Wide{b.y - a.y} * (q.x - a.x) < 0) inside = false;
+                    near = seg_dist2(double(q.x), double(q.y), a, b) <= R2;
+                }
+                if (inside || near) fn(x, y);
+            }
+        return;
+    }
     if (const Box* box = std::get_if<Box>(&shape)) {
         // Το box ⊕ e λογίζεται ως ορθογώνιο (υπερσύνολο του Minkowski sum με
         // στρογγυλεμένες γωνίες): λίγο συντηρητικό στις γωνίες, ποτέ μικρότερο.
@@ -221,18 +260,43 @@ RoutingGrid GridBuilder::build() const {
     edge_band(edge_track_margin(rules, step_), CellFlag::Obstacle);
     edge_band(edge_via_margin(rules), CellFlag::ViaForbidden);
 
+    // 1b. Keepouts: rule areas and unplated holes, dilated like the outline by
+    //     half the track / via, and for a hole also by the clearance. A via
+    //     has copper on every layer, so one forbidden layer forbids it.
+    for (const Keepout& k : b.keepouts()) {
+        const auto mark_area = [&](Coord e, auto&& fn) {
+            const Coord r = k.radius + e + (k.hole ? rules.clearance : 0);
+            const Coord m = r + GridBuilder::chord_margin(r, step_);
+            Box bb{k.polygon[0], k.polygon[0]};
+            for (const Point& p : k.polygon) bb = bb.united(Box{p, p});
+            const CellRange c = cover(xf, g, bb, m);
+            for (Wide y = c.y0; y <= c.y1; ++y)
+                for (Wide x = c.x0; x <= c.x1; ++x)
+                    if (near_polygon(k.polygon, {xf.to_nm_x(x), xf.to_nm_y(y)}, m)) fn(x, y);
+        };
+        if (k.tracks)
+            mark_area(half_track, [&](Wide x, Wide y) {
+                for (std::size_t z = 0; z < L; ++z)
+                    if (k.layers.test(LayerId::from_index(z))) g.at(at(x, y, z)).set(CellFlag::Obstacle);
+            });
+        if (k.vias)
+            mark_area(half_up(rules.via_diameter), [&](Wide x, Wide y) {
+                for (std::size_t z = 0; z < L; ++z) g.at(at(x, y, z)).set(CellFlag::ViaForbidden);
+            });
+    }
+
     // 2. Pads: πρώτα clearance και core σε κάθε layer του pad.
     for (const Pad& pad : b.pads()) {
         const bool through = pad.is_through_hole();
         for (std::size_t z = 0; z < L; ++z) {
             if (!pad.on_layer(LayerId::from_index(z))) continue;
-            for_each_covered(xf, g, pad.shape, pad_e,
+            for_each_covered(xf, g, pad, pad_e,
                              [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, false, through); });
-            for_each_covered(xf, g, pad.shape, 0,
+            for_each_covered(xf, g, pad, 0,
                              [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, true, through); });
         }
         // Via: ένα via πιάνει όλα τα layers, άρα η απαγόρευση ισχύει παντού.
-        for_each_covered(xf, g, pad.shape, via_e, [&](Wide x, Wide y) {
+        for_each_covered(xf, g, pad, via_e, [&](Wide x, Wide y) {
             for (std::size_t z = 0; z < L; ++z) g.at(at(x, y, z)).set(CellFlag::ViaForbidden);
         });
     }
@@ -240,8 +304,25 @@ RoutingGrid GridBuilder::build() const {
     // 3. Access κόμβοι: μετά από όλα τα pads, ώστε καμία σύγκρουση να μην τους κλείσει.
     rg.pad_access.assign(b.pad_count(), CellIndex::invalid());
     for (const Pad& pad : b.pads()) {
-        const Wide x = std::clamp<Wide>(xf.round_x(pad.position.x), 0, w - 1);
-        const Wide y = std::clamp<Wide>(xf.round_y(pad.position.y), 0, h - 1);
+        Wide x = std::clamp<Wide>(xf.round_x(pad.position.x), 0, w - 1);
+        Wide y = std::clamp<Wide>(xf.round_y(pad.position.y), 0, h - 1);
+        // An SMD pad whose origin is too close to other copper (the tip of the
+        // next pad of a solder jumper, the board edge) is entered at the
+        // nearest free node of its copper instead. A hole has one position.
+        if (pad.net.valid() && !pad.is_through_hole()) {
+            for (std::size_t z = 0; z < L; ++z) {
+                if (!pad.on_layer(LayerId::from_index(z)) || !g.at(at(x, y, z)).has(CellFlag::Obstacle)) continue;
+                Wide best = -1, bx = x, by = y;
+                for_each_covered(xf, g, pad, 0, [&](Wide px, Wide py) {
+                    const GridCell& c = g.at(at(px, py, z));
+                    if (c.owner != pad.net || c.has(CellFlag::Obstacle)) return;
+                    const Wide d = (px - x) * (px - x) + (py - y) * (py - y);
+                    if (best < 0 || d < best) best = d, bx = px, by = py;
+                });
+                x = bx, y = by;
+                break;
+            }
+        }
         bool first = true;
         for (std::size_t z = 0; z < L; ++z) {
             if (!pad.on_layer(LayerId::from_index(z))) continue;

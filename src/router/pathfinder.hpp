@@ -19,6 +19,10 @@
 //       conflict back and forth in consecutive iterations)
 //     • present_factor *= present_growth
 //     • rip up the conflicting nets and reroute them
+// A net without any path is not tried again: other nets only make cells
+// expensive, never impassable, so what blocks it are pads and the outline, and
+// those do not change. (Each such attempt floods the whole reachable grid, the
+// slowest search there is.)
 //
 // ─── Conflict ────────────────────────────────────────────────────────────────
 // Conflict = a node of one net inside another net's clearance halo (see
@@ -55,6 +59,9 @@ struct PathFinderOptions {
     std::uint16_t history_increment = 1;      ///< history added per conflicting node
     float         history_growth    = 1.4f;   ///< multiplier of existing history (1 = linear)
     SearchCosts   costs{};                    ///< A* move costs
+    /// Give up at once if a net cannot be routed at all. For callers that will
+    /// retry with other rules and only need a complete result.
+    bool          stop_if_unroutable = false;
 };
 
 /// @brief Negotiated-congestion router over a RoutingGrid.

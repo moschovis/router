@@ -454,6 +454,106 @@ static void test_mixed_full_flow() {
     CHECK(violations == 0);
 }
 
+/// Three 0.3 x 1.2 mm pads in a row at 0.65 mm pitch, turned by 45 degrees.
+static Board turned_row(bool outlines) {
+    Board b = make_board();
+    const double c = std::sqrt(0.5);
+    for (int i = 0; i < 3; ++i) {
+        const double along = (i - 1) * 0.65;
+        Pad p;
+        p.pin = {"U1", std::to_string(i + 1)};
+        p.position = {mm(5 + along * c), mm(4 + along * c)};
+        std::vector<Point> hull;
+        for (const auto& [u, v] : {std::pair{-0.15, -0.6}, {0.15, -0.6}, {0.15, 0.6}, {-0.15, 0.6}})
+            hull.push_back({p.position.x + mm((u - v) * c), p.position.y + mm((u + v) * c)});
+        Box bb{hull[0], hull[0]};
+        for (const Point& q : hull) bb = bb.united(Box{q, q});
+        p.shape = bb;
+        if (outlines) p.outline = {convex_hull(hull), 0};
+        p.layers = LayerMask::single(LayerId{0});
+        p.net = b.add_net("N" + std::to_string(i));
+        b.add_pad(std::move(p));
+    }
+    return b;
+}
+
+// 6b. An IC at 45 degrees: the boxes around its pads overlap, the pads do not.
+static void test_turned_pads() {
+    for (const bool outlines : {false, true}) {
+        const Board b = turned_row(outlines);
+        const RoutingGrid rg = GridBuilder{b}.build();
+        // A track can leave the middle pad along its own axis, up-left.
+        bool open = true;
+        for (int k = 1; k <= 12; ++k) {
+            const GridPos a = rg.grid.pos(rg.pad_access[1]);
+            open &= rg.grid.at(rg.grid.index({a.x - k, a.y + k, a.layer})).passable_for(NetId{1});
+        }
+        CHECK(open == outlines);
+    }
+    // Every node kept free for pad 2 really has the clearance to pads 1 and 3.
+    const Board b = turned_row(true);
+    const RoutingGrid rg = GridBuilder{b}.build();
+    const double need = static_cast<double>(b.rules().clearance + b.rules().track_width / 2);
+    for (std::uint32_t i = 0; i < rg.grid.stride_z(); ++i) {
+        const CellIndex c{i};
+        if (!rg.grid.at(c).passable_for(NetId{1})) continue;
+        const Point q = rg.xf.to_nm(rg.grid.pos(c));
+        for (const std::size_t k : {std::size_t{0}, std::size_t{2}}) {
+            const std::vector<Point>& h = b.pads()[k].outline.hull;
+            double d = 1e18;
+            for (std::size_t e = 0; e < h.size(); ++e) {
+                const Point s = h[e], t = h[(e + 1) % h.size()];
+                const double dx = double(t.x - s.x), dy = double(t.y - s.y);
+                const double f = std::clamp((double(q.x - s.x) * dx + double(q.y - s.y) * dy) / (dx * dx + dy * dy), 0.0, 1.0);
+                d = std::min(d, std::hypot(double(q.x - s.x) - f * dx, double(q.y - s.y) - f * dy));
+            }
+            CHECK(d >= need);
+        }
+    }
+}
+
+// 6c. An SMD pad whose centre is too close to other copper is entered at the
+//     nearest free node of its copper (solder jumpers, arrow-shaped pads).
+static void test_crowded_pad_access() {
+    Board b = make_board();
+    Pad p;
+    p.layers = LayerMask::single(LayerId{0});
+    p.pin = {"JP1", "1"};
+    p.position = {mm(4.3), mm(4)};
+    p.shape = Box::from_corners({mm(3.8), mm(3.3)}, {mm(4.8), mm(4.7)});
+    p.net = b.add_net("A");
+    b.add_pad(p);
+    p.pin = {"JP1", "2"};
+    p.position = {mm(5.1), mm(4)};  // KiCad puts the origin near the gap
+    p.shape = Box::from_corners({mm(5.0), mm(3.3)}, {mm(6.2), mm(4.7)});
+    p.net = b.add_net("B");
+    b.add_pad(p);
+    const RoutingGrid rg = GridBuilder{b}.build();
+    const GridPos a = rg.grid.pos(rg.pad_access[1]);
+    CHECK(a == rg.grid.pos(rg.grid.index(P(52, 40, 0))));  // 4.8 + 0.325 mm, rounded up
+    CHECK(rg.grid.at(rg.pad_access[1]).passable_for(NetId{1}) && rg.grid.at(rg.pad_access[1]).has(CellFlag::Pin));
+}
+
+// 6d. Copper keeps half a track plus the clearance from an unplated hole, and
+//     half a track from a rule area; a wire keepout lets vias pass.
+static void test_keepouts() {
+    Board b = make_board();
+    b.add_keepout({{{mm(3), mm(4)}}, mm(1), LayerMask::first_n(2), true, true, true});
+    b.add_keepout({{{mm(6), mm(3)}, {mm(8), mm(3)}, {mm(8), mm(5)}, {mm(6), mm(5)}}, 0,
+                   LayerMask::single(LayerId{0}), true, false, false});
+    const RoutingGrid rg = GridBuilder{b}.build();
+    const auto blocked = [&](Wide x, Wide y, std::size_t z) {
+        return rg.grid.at(rg.grid.index(P(x, y, z))).has(CellFlag::Obstacle);
+    };
+    const auto no_via = [&](Wide x, Wide y) {
+        return rg.grid.at(rg.grid.index(P(x, y, 0))).has(CellFlag::ViaForbidden);
+    };
+    CHECK(blocked(30, 40, 0) && blocked(30, 40, 1) && blocked(43, 40, 0) && !blocked(44, 40, 0));  // 1.325 mm
+    CHECK(no_via(44, 40) && !no_via(46, 40));                                                        // 1.5 mm
+    CHECK(blocked(70, 40, 0) && !blocked(70, 40, 1) && !no_via(70, 40));
+    CHECK(blocked(59, 40, 0) && !blocked(58, 40, 0) && !blocked(82, 40, 0));
+}
+
 int main() {
     static_assert(sizeof(GridCell) == 12);
     test_conversion();
@@ -464,6 +564,9 @@ int main() {
     test_edge_and_conflicts();
     test_polygon_outline();
     test_mixed_layers();
+    test_turned_pads();
+    test_crowded_pad_access();
+    test_keepouts();
     test_route_under_smd();
     test_tht_entry();
     test_stacked_smd_needs_via();

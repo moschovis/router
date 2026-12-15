@@ -129,13 +129,13 @@ SesStats write_ses(std::ostream& out, const Board& board, const grid::RoutingGri
             << to_units(board.rules().via_diameter) << " 0 0)\n        )\n";
     out << "        (attach off)\n      )\n    )\n";
 
-    const Wide width = to_units(board.rules().track_width);
     out << "    (network_out\n";
     for (const router::NetRoute& r : result.routes) {
         if (!r.routed) continue;
         const NetGeometry geo = simplify_route(rg, r);
         if (geo.wires.empty() && geo.vias.empty()) continue;
         ++st.nets;
+        const Wide width = to_units(board.track_width_of(r.net));
         out << "      (net " << quote(board.net(r.net).name()) << "\n";
         for (const WirePath& w : geo.wires) {
             out << "        (wire\n          (path " << layer_name(w.layer) << " " << width;

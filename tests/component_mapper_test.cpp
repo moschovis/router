@@ -445,6 +445,16 @@ void test_instrumentation_amps() {
     CHECK(pads_are(b, comp(db, "U1"), {"N_RG1", "N_Vin-", "N_Vin+", "N_V-", "N_Ref", "N_Vo", "N_V+", "N_RG2"}));
     CHECK(db.warnings.empty());
 
+    // AD8221 / AD8226: inputs on 1 and 4, RG on 2 and 3, not the AD620 pinout.
+    const CircuitGraph e = named_ic("AD8221", "", {"IN-", "RG1", "RG2", "IN+", "VEE", "REF", "OUT", "VCC"});
+    const MappedDesign de = ComponentMapper{}.map(e);
+    CHECK(pads_are(e, comp(de, "U1"), {"N_IN-", "N_RG1", "N_RG2", "N_IN+", "N_VEE", "N_REF", "N_OUT", "N_VCC"}));
+    CHECK(has_warning(de, "U1", "SOIC-8 / MSOP only"));
+    const CircuitGraph f = parse_asc(one_opamp("AD8226ARZ"));  // drawn as an op-amp
+    const MappedDesign df = ComponentMapper{}.map(f);
+    CHECK(pads_are(f, comp(df, "U1"), {"N", "", "", "P", "VEE", "", "O", "VCC"}));
+    CHECK(has_warning(df, "U1", "RG (pads 2, 3)") && has_warning(df, "U1", "REF (pad 6)"));
+
     // An unknown pin name falls back to the generic IC, with a note.
     const MappedDesign du = ComponentMapper{}.map(named_ic("INA333", "INA333", {"IN+", "IN-", "FOO"}));
     CHECK(has_warning(du, "U1", "unknown pin name 'FOO'") && has_warning(du, "U1", "unrecognized IC pinout"));
@@ -464,6 +474,9 @@ void test_tlc_packages() {
         {"TLC272", "DIP-8", dual},     {"TLC27L2CP", "DIP-8", dual},    {"TLV2372", "DIP-8", dual},
         {"TLC2274", "DIP-14", quad},   {"TLC2274ACN", "DIP-14", quad},  {"TLC27L4", "DIP-14", quad},
         {"TLC27L4CN", "DIP-14", quad}, {"TLC2254", "DIP-14", quad},     {"tlc084", "DIP-14", quad},
+        {"LT1013CN8", "DIP-8", dual},  {"AD822AN", "DIP-8", dual},      {"LF353", "DIP-8", dual},
+        {"OPA2134PA", "DIP-8", dual},  {"OPA227P", "DIP-8", single},    {"OPA277", "DIP-8", single},
+        {"OPA4134", "DIP-14", quad},   {"LT1014", "DIP-14", quad},      {"LF347N", "DIP-14", quad},
     };
     for (const auto& k : kCases) {
         const CircuitGraph g = parse_asc(one_opamp(k.value));
@@ -602,6 +615,26 @@ void test_generic_ic() {
     CHECK(!d.has_unconfirmed_components() && pad_net(g, comp(d, "U1"), 14) == "N_14");
 }
 
+// f) LM386: LTspice's SpiceOrder is not the pad order; an op-amp symbol
+//    renamed LM386 must not get the single op-amp's output pad.
+void test_lm386() {
+    const CircuitGraph a = named_ic("LM386", "LM386", {"inn", "inp", "byp", "g1", "g8", "out", "vs", "gnd"});
+    const MappedDesign da = ComponentMapper{}.map(a);
+    CHECK(comp(da, "U1").footprint_id == "DIP-8" && da.warnings.empty());
+    CHECK(pads_are(a, comp(da, "U1"), {"N_g1", "N_inn", "N_inp", "N_gnd", "N_out", "N_vs", "N_byp", "N_g8"}));
+    const CircuitGraph b = parse_asc(one_opamp("LM386N-1"));
+    CHECK(pads_are(b, comp(ComponentMapper{}.map(b), "U1"), {"", "N", "P", "VEE", "O", "VCC", "", ""}));
+}
+
+// g) An op-amp whose package is not known is bound as a single, with a note.
+void test_unknown_opamp_package() {
+    const auto noted = [](const char* value) {
+        return has_warning(ComponentMapper{}.map(parse_asc(one_opamp(value))), "U1", "not known");
+    };
+    CHECK(noted("AD8066") && noted("LT1366"));
+    CHECK(!noted("LM741") && !noted("TL072") && !noted("LT1001") && !noted("OPA2134") && !noted(""));
+}
+
 // h) Part of a quad, supply pins wired on one unit only (any unit).
 void test_partial_multi_unit() {
     for (const bool first : {true, false}) {
@@ -628,6 +661,8 @@ int main() {
     test_io_header_split();
     test_instrumentation_amps();
     test_tlc_packages();
+    test_lm386();
+    test_unknown_opamp_package();
     test_student_parts();
     test_generic_ic();
     test_partial_multi_unit();

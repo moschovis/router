@@ -132,6 +132,12 @@ struct PadstackDef {
     std::vector<ShapeDef> shapes;
 };
 
+/// @brief (keepout ..), (wire_keepout ..) or (via_keepout ..).
+struct KeepoutDef {
+    ShapeDef shape;
+    bool     tracks = true, vias = true;
+};
+
 /// @brief (pin PADSTACK [(rotate A)] ID X Y) inside an image.
 struct ImagePin {
     std::string_view padstack;
@@ -141,7 +147,8 @@ struct ImagePin {
 
 /// @brief (image NAME ...): a footprint, as a list of pins.
 struct ImageDef {
-    std::vector<ImagePin> pins;
+    std::vector<ImagePin>   pins;
+    std::vector<KeepoutDef> keepouts;  ///< in image coordinates; KiCad's unplated holes
 };
 
 /// @brief (place REF X Y SIDE ROT): one placed component instance.
@@ -155,6 +162,13 @@ struct PlaceDef {
 struct NetDef {
     std::string_view              name;
     std::vector<std::string_view> pins;
+};
+
+/// @brief (class NAME NET... (circuit ..) (rule ..)): a KiCad net class.
+struct ClassDef {
+    std::vector<std::string_view> nets;
+    std::optional<Coord>          width, clearance;
+    std::string_view              via;  ///< padstack name, empty if absent
 };
 
 /// @brief (layer NAME ...); order defines LayerId.
@@ -318,7 +332,7 @@ private:
                     if (!b.points.empty()) boundaries_.push_back(std::move(b));
                 });
             } else if (head.is("rule")) {
-                rule();
+                rule(track_width_, clearance_);
             } else if (head.is("via")) {
                 if (lex_.peek().is_word()) via_padstack_ = expect_word().text;
                 lex_.skip_rest_of_list();
@@ -326,8 +340,10 @@ private:
                 const Token kind = expect_word();
                 if (kind.is("wire") && peek_is_number()) grid_step_ = length();
                 lex_.skip_rest_of_list();
+            } else if (head.is("keepout") || head.is("via_keepout") || head.is("wire_keepout")) {
+                keepout(head, keepouts_);
             } else {
-                lex_.skip_rest_of_list();  // keepout, plane, control, autoroute, ...
+                lex_.skip_rest_of_list();  // plane, control, autoroute, ...
             }
         });
     }
@@ -335,16 +351,17 @@ private:
     /// @brief (rule ...): track width and the general clearance. Typed
     ///        clearances such as (clearance 50 (type smd_smd)) are special
     ///        cases and are ignored; the last untyped value wins.
-    void rule() {
+    /// @param[out] width, clearance Set if present.
+    void rule(std::optional<Coord>& width, std::optional<Coord>& clearance) {
         children([&](const Token& head) {
             if (head.is("width")) {
-                track_width_ = length();
+                width = length();
                 lex_.skip_rest_of_list();
             } else if (head.is("clearance")) {
                 const Coord c = length();
                 bool typed = false;  // (clearance 50 (type smd_smd)) = ειδική περίπτωση
                 children([&](const Token&) { typed = true; lex_.skip_rest_of_list(); });
-                if (!typed) clearance_ = c;
+                if (!typed) clearance = c;
             } else {
                 lex_.skip_rest_of_list();
             }
@@ -366,7 +383,11 @@ private:
         const std::string_view name = expect_word().text;
         ImageDef img;
         children([&](const Token& head) {
-            if (!head.is("pin")) { lex_.skip_rest_of_list(); return; }  // outline, keepout, ...
+            if (head.is("keepout") || head.is("via_keepout") || head.is("wire_keepout")) {
+                keepout(head, img.keepouts);
+                return;
+            }
+            if (!head.is("pin")) { lex_.skip_rest_of_list(); return; }  // outline, ...
             // (pin PADSTACK [(rotate DEG)] PIN_ID X Y)
             ImagePin pin;
             pin.padstack = expect_word().text;
@@ -392,6 +413,56 @@ private:
             warn("duplicate image '" + std::string{name} + "', first one kept");
     }
 
+    /// @brief One (circle | rect | polygon | path LAYER ...) list, including
+    ///        its ')'. @param owner Named in the warning about a bad shape.
+    /// @return The shape, or nullopt (after a warning) if it is unusable.
+    std::optional<ShapeDef> shape(const Token& kind, const std::string& owner) {
+        ShapeDef s;
+        s.layer = expect_word().text;
+        if (kind.is("circle")) {
+            s.kind = ShapeKind::Circle;
+            s.diameter = length();
+            s.points = point_list();
+            if (s.points.empty()) s.points.push_back({0, 0});
+        } else if (kind.is("rect")) {
+            s.kind = ShapeKind::Rect;
+            s.points = point_list();
+        } else if (kind.is("polygon")) {
+            s.kind = ShapeKind::Polygon;
+            length();  // aperture
+            s.points = point_list();
+        } else if (kind.is("path")) {
+            s.kind = ShapeKind::Path;
+            s.width = length();
+            s.points = point_list();
+        } else {
+            warn(owner + ": shape '" + std::string{kind.text} + "' ignored");
+            lex_.skip_rest_of_list();
+            return std::nullopt;
+        }
+        lex_.skip_rest_of_list();
+        const bool ok = s.kind == ShapeKind::Circle ? s.diameter > 0
+                      : s.kind == ShapeKind::Rect   ? s.points.size() == 2
+                                                    : !s.points.empty();
+        if (ok) return s;
+        warn(owner + ": malformed shape ignored");
+        return std::nullopt;
+    }
+
+    /// @brief (keepout [NAME] SHAPE ...), wire_keepout (tracks only) and
+    ///        via_keepout (vias only). A (window ..) is ignored: the area
+    ///        then stays larger than needed, never smaller.
+    void keepout(const Token& head, std::vector<KeepoutDef>& out) {
+        children([&](const Token& kind) {
+            if (kind.is("window") || kind.is("rule") || kind.is("sequence_number")) {
+                lex_.skip_rest_of_list();
+                return;
+            }
+            if (auto s = shape(kind, "keepout"))
+                out.push_back({std::move(*s), !head.is("via_keepout"), !head.is("wire_keepout")});
+        });
+    }
+
     /// @brief (padstack NAME ...): circle/rect/polygon/path shapes per layer.
     void padstack() {
         const std::string_view name = expect_word().text;
@@ -399,36 +470,7 @@ private:
         children([&](const Token& head) {
             if (!head.is("shape")) { lex_.skip_rest_of_list(); return; }  // attach, rotate, ...
             children([&](const Token& kind) {
-                ShapeDef s;
-                s.layer = expect_word().text;
-                if (kind.is("circle")) {
-                    s.kind = ShapeKind::Circle;
-                    s.diameter = length();
-                    s.points = point_list();
-                    if (s.points.empty()) s.points.push_back({0, 0});
-                } else if (kind.is("rect")) {
-                    s.kind = ShapeKind::Rect;
-                    s.points = point_list();
-                } else if (kind.is("polygon")) {
-                    s.kind = ShapeKind::Polygon;
-                    length();  // aperture
-                    s.points = point_list();
-                } else if (kind.is("path")) {
-                    s.kind = ShapeKind::Path;
-                    s.width = length();
-                    s.points = point_list();
-                } else {
-                    warn("padstack '" + std::string{name} + "': shape '" +
-                         std::string{kind.text} + "' ignored");
-                    lex_.skip_rest_of_list();
-                    return;
-                }
-                lex_.skip_rest_of_list();
-                const bool ok = s.kind == ShapeKind::Circle ? s.diameter > 0
-                              : s.kind == ShapeKind::Rect   ? s.points.size() == 2
-                                                            : !s.points.empty();
-                if (ok) ps.shapes.push_back(std::move(s));
-                else warn("padstack '" + std::string{name} + "': malformed shape ignored");
+                if (auto s = shape(kind, "padstack '" + std::string{name} + "'")) ps.shapes.push_back(std::move(*s));
             });
         });
         if (!padstacks_.emplace(name, std::move(ps)).second)
@@ -469,10 +511,33 @@ private:
     }
 
     // -- network ------------------------------------------------------------------
-    /// @brief (network (net NAME (pins REF-PIN ...)) ...).
+    /// @brief (class NAME NET... (circuit (use_via PADSTACK)) (rule (width W)
+    ///        (clearance C))). Typed clearances are ignored, as in rule().
+    void net_class() {
+        ClassDef c;
+        (void)expect_word();  // class name
+        children(
+            [&](const Token& head) {
+                if (head.is("circuit")) {
+                    children([&](const Token& h) {
+                        if (h.is("use_via") && lex_.peek().is_word()) c.via = expect_word().text;
+                        lex_.skip_rest_of_list();
+                    });
+                } else if (head.is("rule")) {
+                    rule(c.width, c.clearance);
+                } else {
+                    lex_.skip_rest_of_list();
+                }
+            },
+            [&](const Token& net) { c.nets.push_back(net.text); });
+        classes_.push_back(std::move(c));
+    }
+
+    /// @brief (network (net NAME (pins REF-PIN ...)) ... (class ...) ...).
     void network() {
         children([&](const Token& head) {
-            if (!head.is("net")) { lex_.skip_rest_of_list(); return; }  // class, ...
+            if (head.is("class")) { net_class(); return; }
+            if (!head.is("net")) { lex_.skip_rest_of_list(); return; }
             NetDef n;
             n.name = expect_word().text;
             children([&](const Token& h) {
@@ -546,7 +611,7 @@ private:
         if (track_width_) r.track_width = *track_width_;
         if (clearance_)   r.clearance = *clearance_;
         if (grid_step_ && *grid_step_ > 0) r.grid_step = *grid_step_;
-        via_rules(r);
+        via_rules(r, via_padstack_);
 
         // Pads: για κάθε τοποθετημένο component, κάθε pin του image του.
         std::size_t approximated = 0;
@@ -557,6 +622,7 @@ private:
                      std::string{pl.image} + "'");
                 continue;
             }
+            for (const KeepoutDef& k : img->second.keepouts) add_keepout(board, k, &pl.place);
             for (const ImagePin& pin : img->second.pins) {
                 const auto ps = padstacks_.find(pin.padstack);
                 if (ps == padstacks_.end()) {
@@ -593,21 +659,127 @@ private:
             }
         }
 
+        // KiCad also writes (keepout ..) for areas that forbid nothing, such
+        // as the placement areas of its multi-channel tool. An area around
+        // pads that must be connected cannot be a real ban.
+        std::size_t not_bans = 0;
+        for (const KeepoutDef& k : keepouts_) {
+            if (k.tracks && k.vias && holds_routable_pad(board, k)) ++not_bans;
+            else add_keepout(board, k, nullptr);
+        }
+        if (not_bans > 0)
+            warn(std::to_string(not_bans) + " keepout area(s) contain pads that must be connected, so they are taken "
+                 "as placement areas and not as a ban on copper");
+        res.default_rules = r;
+        apply_classes(board);
+
         res.design_name  = std::string{design_name_};
         res.via_padstack = std::string{via_padstack_};
         res.warnings = std::move(warnings_);
         return res;
     }
 
+    /// @return true if a pad of a routable net has its centre inside the area
+    ///         on one of its layers (even-odd rule). O(pads · vertices).
+    [[nodiscard]] bool holds_routable_pad(const Board& board, const KeepoutDef& k) const {
+        const auto mask = layer_mask(k.shape.layer, false);
+        std::vector<Point> poly = k.shape.points;
+        if (k.shape.kind == ShapeKind::Rect && poly.size() == 2)
+            poly = {poly[0], {poly[1].x, poly[0].y}, poly[1], {poly[0].x, poly[1].y}};
+        if (!mask || poly.size() < 3) return false;
+        return std::ranges::any_of(board.pads(), [&](const Pad& pad) {
+            if (!pad.net || !board.net(pad.net).routable()) return false;
+            bool same_layer = false, inside = false;
+            for (std::size_t i = 0; i < layers_.size(); ++i)
+                same_layer |= mask->test(LayerId::from_index(i)) && pad.on_layer(LayerId::from_index(i));
+            const Point q = pad.position;
+            for (std::size_t i = 0; i < poly.size(); ++i) {
+                const Point a = poly[i], b = poly[(i + 1) % poly.size()];
+                if ((a.y <= q.y) != (b.y <= q.y) &&
+                    static_cast<double>(q.x) < static_cast<double>(a.x) + static_cast<double>(q.y - a.y) *
+                                                   static_cast<double>(b.x - a.x) / static_cast<double>(b.y - a.y))
+                    inside = !inside;
+            }
+            return same_layer && inside;
+        });
+    }
+
+    /// @brief One keepout into board coordinates. @param place Placement of
+    ///        its image, nullptr for an area of the board itself. A circle in
+    ///        an image is how KiCad exports an unplated (mounting) hole.
+    void add_keepout(Board& board, const KeepoutDef& k, const Placement* place) {
+        const auto mask = layer_mask(k.shape.layer, place != nullptr && place->back);
+        if (!mask) {
+            warn("keepout: unknown layer '" + std::string{k.shape.layer} + "'");
+            return;
+        }
+        Keepout out;
+        out.layers = *mask;
+        out.tracks = k.tracks;
+        out.vias = k.vias;
+        out.hole = place != nullptr && k.shape.kind == ShapeKind::Circle;
+        out.polygon = k.shape.points;
+        if (k.shape.kind == ShapeKind::Circle) out.radius = k.shape.diameter / 2;
+        if (k.shape.kind == ShapeKind::Path) out.radius = k.shape.width / 2;
+        if (k.shape.kind == ShapeKind::Rect) {
+            const Point a = k.shape.points[0], c = k.shape.points[1];
+            out.polygon = {a, {c.x, a.y}, c, {a.x, c.y}};
+        }
+        if (place != nullptr)
+            for (Point& p : out.polygon) p = place->apply(p);
+        board.add_keepout(std::move(out));
+    }
+
+    /// @brief Net classes -> per-net track widths, and the strictest class
+    ///        values into the board rules (see the header). Classes without a
+    ///        routable net do not count: an unused "HV" class must not widen
+    ///        the spacing of the whole board. O(Σ class nets).
+    void apply_classes(Board& board) {
+        DesignRules& r = board.rules();
+        const DesignRules base = r;
+        bool any = false;
+        for (const ClassDef& c : classes_) {
+            bool used = false;
+            for (const std::string_view name : c.nets) {
+                const auto id = board.find_net(name);
+                if (!id || !board.net(*id).routable()) continue;
+                used = true;
+                board.set_net_track_width(*id, c.width.value_or(base.track_width));
+            }
+            if (!used) continue;
+            DesignRules via = base;
+            if (!c.via.empty()) via_rules(via, c.via);
+            // The first used class replaces the structure rule, later ones
+            // only tighten it: KiCad repeats the default class here.
+            r.track_width = any ? std::max(r.track_width, c.width.value_or(base.track_width))
+                                : c.width.value_or(base.track_width);
+            r.clearance = std::max(r.clearance, c.clearance.value_or(base.clearance));
+            // All vias of a session share one padstack: the largest.
+            if (!c.via.empty() && padstacks_.contains(c.via) && via.via_diameter > r.via_diameter) {
+                r.via_diameter = via.via_diameter;
+                r.via_drill = via.via_drill;
+                via_padstack_ = c.via;
+            }
+            any = true;
+        }
+        // Nets outside every class follow the structure rule.
+        if (any)
+            for (const Net& n : board.nets())
+                if (n.routable() && n.track_width() == 0) {
+                    board.set_net_track_width(n.id(), base.track_width);
+                    r.track_width = std::max(r.track_width, base.track_width);
+                }
+    }
+
     /// @brief Via diameter from its padstack. DSN has no drill size; KiCad only
     ///        encodes it in the name, e.g. "Via[0-1]_600:300_um" (heuristic).
-    void via_rules(DesignRules& r) {
-        if (via_padstack_.empty()) return;
-        if (const auto ps = padstacks_.find(via_padstack_); ps != padstacks_.end()) {
+    void via_rules(DesignRules& r, std::string_view padstack) const {
+        if (padstack.empty()) return;
+        if (const auto ps = padstacks_.find(padstack); ps != padstacks_.end()) {
             for (const ShapeDef& s : ps->second.shapes)
                 if (s.kind == ShapeKind::Circle) { r.via_diameter = s.diameter; break; }
         }
-        const std::string_view n = via_padstack_;
+        const std::string_view n = padstack;
         const auto colon = n.rfind(':');
         const auto us = n.rfind('_');
         if (colon == std::string_view::npos || us == std::string_view::npos || us < colon) return;
@@ -617,8 +789,9 @@ private:
     }
 
     /// @brief Builds the absolute Pad for one pin of one placed image.
-    ///        Non-rectangular or rotated shapes are approximated by their
-    ///        bounding rectangle/circle (counted in `approximated`).
+    ///        Non-rectangular or rotated shapes get their convex hull as
+    ///        Pad::outline if the bounding rectangle is a poor fit, and are
+    ///        approximated by that rectangle (counted in `approximated`) if not.
     /// @return The pad, or nullopt if no shape lies on a known layer.
     std::optional<Pad> make_pad(const PlaceDef& pl, const ImagePin& pin, const PadstackDef& ps,
                                 std::size_t& approximated) {
@@ -633,6 +806,9 @@ private:
         std::optional<Box> box;
         std::optional<Disk> disk;
         bool all_same_disk = true;
+        std::vector<Point> corners;  // of all shapes, for the hull
+        Coord radius = 0;
+        bool inexact = false;
         for (const ShapeDef& s : ps.shapes) {
             const auto mask = layer_mask(s.layer, pl.place.back);
             if (!mask) {
@@ -649,23 +825,29 @@ private:
                 if (disk && !(*disk == d)) all_same_disk = false;
                 if (!disk) disk = d;
                 sb = d.bbox();
+                // A circle among other shapes: its box corners cover it.
+                corners.insert(corners.end(), {sb.min, {sb.max.x, sb.min.y}, sb.max, {sb.min.x, sb.max.y}});
             } else {
                 all_same_disk = false;
                 std::vector<Point> pts = s.points;
                 if (s.kind == ShapeKind::Rect) {  // 4 γωνίες, για να ισχύει και μετά από περιστροφή
                     pts = {s.points[0], {s.points[1].x, s.points[0].y}, s.points[1],
                            {s.points[0].x, s.points[1].y}};
-                    if (!right_angle) ++approximated;
+                    if (!right_angle) inexact = true;
                 } else {
-                    ++approximated;
+                    inexact = true;
                 }
                 bool first = true;
                 for (const Point& p : pts) {
                     const Point q = to_board(p);
                     sb = first ? Box{q, q} : sb.united(Box{q, q});
                     first = false;
+                    corners.push_back(q);
                 }
-                if (s.kind == ShapeKind::Path) sb = sb.inflated(s.width / 2);
+                if (s.kind == ShapeKind::Path) {
+                    sb = sb.inflated(s.width / 2);
+                    radius = std::max(radius, s.width / 2);
+                }
             }
             box = box ? box->united(sb) : sb;
         }
@@ -676,7 +858,39 @@ private:
         }
         if (disk && all_same_disk) pad.shape = *disk;
         else pad.shape = *box;
+        if (inexact) {
+            std::vector<Point> hull = convex_hull(std::move(corners));
+            if (hull.size() >= 3 && hull_area(hull, radius) < kPoorFit * static_cast<double>(box->width()) *
+                                                                  static_cast<double>(box->height()))
+                pad.outline = {std::move(hull), radius};
+            else if (hull.size() == 2 && !right_angle && radius > 0)
+                pad.outline = {stadium(hull[0], hull[1]), radius};
+            else
+                ++approximated;
+        }
         return pad;
+    }
+
+    /// A bounding box is kept if the copper fills at least this share of it
+    /// (rounded rectangles do): simpler, and it errs on the safe side.
+    static constexpr double kPoorFit = 0.85;
+
+    /// @return Area of a convex polygon grown by r (nm²). O(n).
+    [[nodiscard]] static double hull_area(const std::vector<Point>& h, Coord r) {
+        double twice = 0, length = 0;
+        for (std::size_t i = 0; i < h.size(); ++i) {
+            const Point a = h[i], b = h[(i + 1) % h.size()];
+            twice += static_cast<double>(a.x) * static_cast<double>(b.y) - static_cast<double>(b.x) * static_cast<double>(a.y);
+            length += std::hypot(static_cast<double>(b.x - a.x), static_cast<double>(b.y - a.y));
+        }
+        const double rr = static_cast<double>(r);
+        return twice / 2 + length * rr + std::numbers::pi * rr * rr;
+    }
+
+    /// @return A 2 nm thin triangle around the axis of a rotated oval pad, so
+    ///         that it is a polygon like every other outline.
+    [[nodiscard]] static std::vector<Point> stadium(Point a, Point b) {
+        return convex_hull({a, b, {b.x + 1, b.y - 1}, {a.x + 1, a.y - 1}, {b.x - 1, b.y + 1}, {a.x - 1, a.y + 1}});
     }
 
     Lexer                                              lex_;
@@ -690,6 +904,8 @@ private:
     std::unordered_map<std::string_view, ImageDef>     images_;
     std::vector<PlaceDef>                              places_;
     std::vector<NetDef>                                nets_;
+    std::vector<ClassDef>                              classes_;
+    std::vector<KeepoutDef>                            keepouts_;
     std::vector<std::string>                           warnings_;
 };
 

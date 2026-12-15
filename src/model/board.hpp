@@ -28,6 +28,7 @@
 
 #include "types.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <iterator>
@@ -87,6 +88,42 @@ using PadShape = std::variant<Box, Disk>;
     }, s);
 }
 
+/// @brief Exact copper of a pad that a rectangle describes badly (rotated by
+///        an odd angle, triangular, ...): a convex polygon grown by a radius.
+///        An IC placed at 45° needs it, because the bounding boxes of its
+///        neighbouring pads overlap although the pads do not.
+struct PadOutline {
+    std::vector<Point> hull;        ///< convex, counter-clockwise; empty = use Pad::shape
+    Coord              radius = 0;  ///< rounding added around the polygon
+
+    [[nodiscard]] bool empty() const noexcept { return hull.empty(); }
+};
+
+/// @brief Convex hull (Andrew's monotone chain), counter-clockwise, without
+///        collinear points. Exact in int64: board coordinates stay below 2³⁰ nm
+///        (≈ 1 m), so the cross products cannot overflow.
+/// @return Fewer than 3 points if the input is degenerate. O(n log n).
+[[nodiscard]] inline std::vector<Point> convex_hull(std::vector<Point> p) {
+    std::sort(p.begin(), p.end(), [](Point a, Point b) { return a.x != b.x ? a.x < b.x : a.y < b.y; });
+    p.erase(std::unique(p.begin(), p.end()), p.end());
+    if (p.size() < 3) return p;
+    const auto right_turn = [](Point o, Point a, Point b) {
+        return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) <= 0;
+    };
+    std::vector<Point> h;
+    const auto chain = [&](auto first, auto last) {
+        const std::size_t base = h.size();
+        for (; first != last; ++first) {
+            while (h.size() >= base + 2 && right_turn(h[h.size() - 2], h.back(), *first)) h.pop_back();
+            h.push_back(*first);
+        }
+        h.pop_back();  // first point of the other chain
+    };
+    chain(p.begin(), p.end());
+    chain(p.rbegin(), p.rend());
+    return h;
+}
+
 /// @brief A physical pad (copper). Through-hole = present on more than one
 ///        layer. KiCad's DSN does not record the hole diameter, so drill == 0
 ///        means "SMD or unknown".
@@ -94,7 +131,8 @@ struct Pad {
     PadId     id{};              ///< assigned by Board::add_pad
     Pin       pin{};
     Point     position{};        ///< pad centre (nm)
-    PadShape  shape{};
+    PadShape  shape{};           ///< always covers the whole pad
+    PadOutline outline{};        ///< tighter copper, if `shape` is a poor fit
     LayerMask layers{};
     Coord     drill = 0;         ///< hole diameter, 0 = SMD or unknown
     bool      plated = true;     ///< false: non-plated hole (NPTH, e.g. M3 mounting hole), no copper
@@ -103,6 +141,17 @@ struct Pad {
     [[nodiscard]] bool is_through_hole() const noexcept { return layers.count() > 1; }
     [[nodiscard]] bool on_layer(LayerId l) const noexcept { return layers.test(l); }
     [[nodiscard]] Box  bbox() const noexcept { return pcb::bbox(shape); }
+};
+
+/// @brief An area without copper: a mounting hole or a rule area. Copper of
+///        any net stays out; pads inside it stay reachable.
+struct Keepout {
+    std::vector<Point> polygon;        ///< any simple polygon; 1 point = a circle, 2 = a line
+    Coord              radius = 0;     ///< added around the polygon
+    LayerMask          layers{};
+    bool               tracks = true;  ///< forbids tracks
+    bool               vias   = true;  ///< forbids vias
+    bool               hole   = false; ///< a drilled hole: copper also keeps the clearance to it
 };
 
 // ---------------------------------------------------------------------------
@@ -124,6 +173,8 @@ public:
     [[nodiscard]] std::size_t            pad_count() const noexcept { return pads_.size(); }
     /// A net with fewer than 2 pads needs no routing.
     [[nodiscard]] bool                   routable() const noexcept { return pads_.size() >= 2; }
+    /// Track width of the net's class (nm); 0 = DesignRules::track_width.
+    [[nodiscard]] Coord                  track_width() const noexcept { return track_width_; }
     /// @}
 
 private:
@@ -131,10 +182,14 @@ private:
     NetId              id_;
     std::string        name_;
     std::vector<PadId> pads_;
+    Coord              track_width_ = 0;
 };
 
 // ---------------------------------------------------------------------------
-// Design rules (spec §3.3). v1: one rule set for the whole board.
+// Design rules (spec §3.3): one set for the whole board. Net classes may give
+// a net its own track width (Net::track_width()); the board rules must then
+// hold the largest width and clearance of any class, because the grid reserves
+// the same space around every track.
 // ---------------------------------------------------------------------------
 
 /// @brief Router-level design rules (nm). The LTspice-to-PCB pipeline fills
@@ -192,6 +247,7 @@ public:
     [[nodiscard]] std::span<const Layer> layers() const noexcept { return layers_; }
     [[nodiscard]] std::span<const Net>   nets() const noexcept { return nets_; }
     [[nodiscard]] std::span<const Pad>   pads() const noexcept { return pads_; }
+    [[nodiscard]] std::span<const Keepout> keepouts() const noexcept { return keepouts_; }
 
     [[nodiscard]] std::size_t layer_count() const noexcept { return layers_.size(); }
     [[nodiscard]] std::size_t net_count() const noexcept { return nets_.size(); }
@@ -260,6 +316,12 @@ public:
         return id;
     }
 
+    /// @brief Adds a copper-free area. @param k Must have at least one point.
+    void add_keepout(Keepout k) {
+        assert(!k.polygon.empty());
+        keepouts_.push_back(std::move(k));
+    }
+
     /// @brief Moves a pad into a net (removing it from its previous net).
     /// @param pad_id Pad. @param net_id Destination net.
     /// @note O(k) in the size of the previous net (std::erase).
@@ -269,6 +331,16 @@ public:
         if (p.net) std::erase(at(nets_, p.net).pads_, pad_id);
         at(nets_, net_id).pads_.push_back(pad_id);
         p.net = net_id;
+    }
+
+    /// @brief Gives a net its own track width (nm), e.g. from its net class.
+    /// @param w 0 restores the board rule.
+    void set_net_track_width(NetId net_id, Coord w) noexcept { at(nets_, net_id).track_width_ = w; }
+
+    /// @return Track width to draw a net with: its own, else the board's. O(1).
+    [[nodiscard]] Coord track_width_of(NetId net_id) const noexcept {
+        const Coord own = net(net_id).track_width();
+        return own > 0 ? own : rules_.track_width;
     }
 
     /// @brief Pre-allocates storage for the expected net and pad counts.
@@ -361,6 +433,7 @@ private:
     std::vector<Layer> layers_;
     std::vector<Net>   nets_;
     std::vector<Pad>   pads_;
+    std::vector<Keepout> keepouts_;
     NameMap<LayerId>   layer_by_name_;
     NameMap<NetId>     net_by_name_;
     NameMap<PadId>     pad_by_pin_;

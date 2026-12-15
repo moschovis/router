@@ -70,6 +70,12 @@ struct PipelineResult {
 };
 
 /// @brief Runs the whole pipeline and writes the SES to `ses_out`.
+///        Net classes: the first attempt keeps the width and clearance of the
+///        strictest class around every track, which satisfies all classes. If
+///        that does not route completely (or cannot, within a short run), the
+///        next attempts use the default class width, then also its clearance;
+///        the best attempt is exported, and a warning names every net drawn
+///        thinner than its class asks for.
 /// @param dsn_text DSN file contents. @param ses_out Output stream. @param opt Options.
 /// @return Statistics and timings.
 /// @throws DsnError, std::invalid_argument, std::length_error on bad input.

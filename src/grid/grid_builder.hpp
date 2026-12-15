@@ -35,7 +35,12 @@
 //   same node claimed by different nets: Obstacle (nobody may pass)
 //   pad without a net:                   core and clearance = Obstacle
 //   access node (nearest to the pad centre): always owner = net, never
-//     Obstacle, so every pad stays reachable even at fine pitch.
+//     Obstacle, so every pad stays reachable even at fine pitch. If the
+//     centre of an SMD pad is an Obstacle, the nearest free node of its
+//     copper is taken instead (solder jumpers, arrow-shaped pads).
+//   pads with a Pad::outline are dilated from that polygon, not from the box.
+//   keepouts: Obstacle on their layers inside area ⊕ ⌈w/2⌉, ViaForbidden on all
+//     layers inside area ⊕ ⌈via_d/2⌉; around a hole both also keep the clearance.
 //   via: ViaForbidden on all layers inside  pad ⊕ (via_d/2 + clearance).
 //
 // ─── Board outline (edge keepout) ────────────────────────────────────────────

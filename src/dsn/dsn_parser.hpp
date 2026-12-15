@@ -16,8 +16,23 @@
 //   (library (image ..) (padstack ..))       -> pins and pad shapes
 //   (placement (component IMG (place ..)))   -> component placements
 //   (network (net NAME (pins ..)))           -> nets
-// Everything else (keepouts, wiring, class, structure polygons, ...) is
-// skipped by parenthesis matching, without error.
+//   (network (class NAME NET.. (circuit (use_via ..)) (rule ..)))  -> net classes
+// Net classes: each net keeps its class track width (Net::track_width()). The
+// board rules become the largest width, clearance and via of any class with a
+// routable net: the router reserves one uniform spacing, so only the strictest
+// class is safe for all. ParseResult::default_rules keeps the default class for
+// boards that cannot be routed that way (see app/pipeline).
+//   (keepout ..), (wire_keepout ..), (via_keepout ..) of the board and of
+//   images                                   -> Board::keepouts()
+// Keepouts: KiCad exports an unplated (mounting) hole as a circle keepout of
+// its image. It also writes (keepout ..) for areas that forbid nothing
+// (placement areas), so one around pads that must be connected is ignored,
+// with a warning. Copper TEXT and graphics are not in KiCad's DSN at all: the
+// router cannot see them.
+// Pads at odd angles keep their convex hull (Pad::outline) where the bounding
+// box fits badly, so the pads of an IC placed at 45° do not block each other.
+// Everything else (wiring, planes, ...) is skipped by parenthesis matching,
+// without error.
 //
 // Units & coordinate conventions
 //   Integer nanometers (100'000 nm = 0.1 mm). The DSN coordinate system is
@@ -47,6 +62,9 @@ struct ParseResult {
     std::string              design_name;
     /// Padstack of (structure (via NAME)), e.g. "Via[0-1]_600:300_um". Empty if absent.
     std::string              via_padstack;
+    /// Rules of (structure (rule ..)), i.e. KiCad's default class. Equal to
+    /// board.rules() if no net class is stricter.
+    DesignRules              default_rules;
     /// Non-fatal issues: approximated shapes, unknown pins in nets, etc.
     std::vector<std::string> warnings;
 };
