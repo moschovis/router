@@ -17,7 +17,7 @@
 // down: (x, y) -> (x, -y)), the usual way to draw a PNP / PMOS with its
 // emitter / source on top.
 // Callers: spice_parser_test, component_mapper_test, placer_test,
-// gui_logic_test, student_circuits_test. Standard library only.
+// gui_logic_test, student_circuits_test, verified_circuits_test. Standard library only.
 #pragma once
 
 #include <cstdlib>
@@ -99,6 +99,12 @@ public:
              {{-112, -96}, {-112, -32}, {-112, 32}, {-112, 96}, {112, 96}, {112, 32}, {112, -32}, {112, -96}}},
             {"4n25", {{-96, -64}, {-96, 32}, {96, -64}, {96, 0}, {96, 32}}},   // A, K, C, E, B
             {"pc817a", {{-96, -48}, {-96, 48}, {96, -48}, {96, 48}}},          // A, K, C, E
+            // In SpiceOrder; the test writes the matching .asy next to the schematic.
+            {"lm386", {{-64, -16}, {-64, 16}, {64, -16}, {-64, -48}, {64, -48}, {64, 48}, {64, 16}, {-64, 48}}},
+            {"ad8221", {{-32, 80}, {-32, -48}, {-32, 48}, {-32, -80}, {0, 96}, {80, 64}, {144, 0}, {0, -96}}},
+            {"ad623", {{-32, -48}, {-32, 80}, {-32, -80}, {0, 96}, {80, 64}, {144, 0}, {0, -96}, {-32, 48}}},
+            {"lt1011", {{-16, 48}, {-32, 16}, {-32, -16}, {0, 48}, {16, -48}, {16, 48}, {48, 0}, {0, -48}}},
+            {"lt1013", {{-32, 80}, {-32, 48}, {0, 32}, {0, 96}, {32, 64}}},
             // LTspice ships no 78xx / LM317; downloaded symbols use the frame
             // of its LT108x regulators: IN, GND or ADJ, OUT.
             {"regulator", {{-128, 0}, {0, 96}, {128, 0}}},

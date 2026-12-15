@@ -21,6 +21,7 @@ plus SOIC-8 / SOIC-14 surface-mount op-amps since Phase 6B), fully offline. It i
 | 6A    | Native file browser, drag-and-drop `.asc`, layer clarity + DRC markers, post-route connectivity/DRC checker, op-amp pin audit | `src/gui/file_dialog.*`, `src/gui/`, `src/router/drc_checker.*`, `src/spice/`, `src/footprint/` | done |
 | 6B    | Recursive `.asy` discovery + op-amp name fallback, zero-pin IC guard, SOIC-8/SOIC-14 SMD op-amps (footprints, pinouts, 0.127 mm router grid, single-layer lands in router/DRC/Gerber/drill/KiCad/canvas) | `src/spice/asc_parser.*`, `src/footprint/`, `src/router/board_bridge.*`, `src/router/drc_checker.*`, `src/export/`, `src/gui/` | done |
 | 6C    | Student schematics: crash-free review table + "Confirm All Suggested", load errors, more LTspice symbols and part families (555, regulators, optocouplers, comparators, transistors by lead name, generic N-pin ICs), partial multi-unit ICs, decoupling capacitors placed at their IC supply pins, connectors balanced over four edges | `src/gui/`, `src/spice/asc_parser.*`, `src/spice/part_names.*`, `src/footprint/`, `src/placer/decoupling.*`, `src/placer/`, `tests/student_circuits_test.cpp`, `tests/asc_builder.hpp` | done |
+| 6D    | Verified circuits: 17 reference circuits checked pad by pad against datasheet tables in the written `.kicad_pcb`, LM386 / AD8221-type / more dual and quad op-amp pinouts; autorouter on real KiCad boards: net classes, keepouts and mounting holes, pads at odd angles | `tests/verified_circuits_test.cpp`, `src/footprint/component_mapper.*`, `src/dsn/`, `src/grid/`, `src/app/pipeline.*`, `src/export/ses_exporter.cpp` | done |
 
 ## Quality standard (required for every commit, and for Phases 3 to 6)
 
@@ -118,6 +119,16 @@ Phase-specific topics that must be documented this way:
   - the supply net and supply pin rules, the pairing order, and the proximity
     cost `w·d + 4w·max(0, d − 12.7 mm)` with its extra annealing moves;
   - `balance_edges()`, shared by `BoardSizer` and `InitialPlacer`.
+- **Phase 6D (Verified circuits / KiCad boards):**
+  - expected pad tables are written by hand from the datasheet, which is cited
+    with its pin names; never copy them from the mapper's output;
+  - the written `.kicad_pcb` is checked without the project's own DRC code;
+  - how net classes become per-net widths plus one strictest clearance, the
+    order of the fallback attempts, and the warning when a class does not fit;
+  - which keepouts are bans, and why a placement area is not;
+  - when a pad uses its convex hull instead of its bounding box, and which node
+    a crowded SMD pad is entered at;
+  - what KiCad's DSN does not contain (copper text, copper graphics).
 
 ### 3. Zero warnings, all tests passing
 

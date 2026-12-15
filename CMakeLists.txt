@@ -243,6 +243,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(smd_opamp_test      tests/smd_opamp_test.cpp          router_core  LABELS integration)
   pcb_add_test(gui_logic_test      tests/gui_logic_test.cpp          gui_core     LABELS integration)
   pcb_add_test(student_circuits_test tests/student_circuits_test.cpp gui_core     LABELS integration)
+  pcb_add_test(verified_circuits_test tests/verified_circuits_test.cpp gui_core   LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει
