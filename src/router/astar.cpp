@@ -273,7 +273,7 @@ CellIndex AStar::search(NetId net, std::span<const CellIndex> sources,
         const auto via = [&](CellIndex to, std::size_t tz) {
             const GridCell& there = grid_.at(to);
             if (!there.passable_for(net)) return;
-            const bool own_pin = here.has(CellFlag::Pin) && there.has(CellFlag::Pin) &&
+            const bool own_pin = here.has(CellFlag::ThroughHole) && there.has(CellFlag::ThroughHole) &&
                                  here.owner == net && there.owner == net;
             if (own_pin) { relax(cur.cell, cur.g, to, p.x, p.y, tz, costs_.via); return; }  // μέσα από την οπή
             if (here.has(CellFlag::ViaForbidden) || there.has(CellFlag::ViaForbidden)) return;

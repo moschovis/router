@@ -71,6 +71,7 @@ enum class CellFlag : std::uint8_t {
     Obstacle     = 1u << 0,  ///< no track may pass (edge margin, conflicting nets, pad without net)
     Pin          = 1u << 1,  ///< the node lies on the copper of a pad
     ViaForbidden = 1u << 2,  ///< no via may be centred here
+    ThroughHole  = 1u << 3,  ///< Pin node of a pad with copper on several layers: its hole joins them
 };
 /// @brief Combines flags.
 [[nodiscard]] constexpr CellFlag operator|(CellFlag a, CellFlag b) noexcept {

@@ -13,7 +13,7 @@ using grid::CellFlag;
 bool through_pin_hop(const Grid3D& g, CellIndex a, CellIndex b, NetId net) noexcept {
     const auto& ca = g.at(a);
     const auto& cb = g.at(b);
-    return ca.has(CellFlag::Pin) && cb.has(CellFlag::Pin) && ca.owner == net && cb.owner == net;
+    return ca.has(CellFlag::ThroughHole) && cb.has(CellFlag::ThroughHole) && ca.owner == net && cb.owner == net;
 }
 
 void finalize_route(const Grid3D& g, NetRoute& r) {

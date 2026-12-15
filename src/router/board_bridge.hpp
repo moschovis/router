@@ -41,7 +41,7 @@
 //     board, B.Cu (layer 0, the only copper) on a 1-layer board. The grid
 //     builder then marks core + clearance only on that layer, so tracks on
 //     the other layer pass under the part, and a layer change on the land is
-//     a real via (route.cpp's through_pin_hop needs Pin on BOTH layers).
+//     a real via (route.cpp's through_pin_hop needs ThroughHole on BOTH layers).
 //     Access: the land's nearest node gets the pad's net and loses Obstacle.
 //     It never lies in a neighbour's clearance zone: with lands 1.27 mm
 //     apart and 0.30 mm half-height, a neighbour's zone reaches 0.30 +

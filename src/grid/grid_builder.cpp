@@ -84,9 +84,10 @@ GridPos at(Wide x, Wide y, std::size_t layer) noexcept {
     return {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), LayerId::from_index(layer)};
 }
 
-/// @brief Applies the marking rules to one node. `core` = on the pad's copper.
+/// @brief Applies the marking rules to one node. `core` = on the pad's copper,
+///        `through` = the pad is a through-hole one.
 ///        A second, different net turns the node into an Obstacle.
-void mark(GridCell& c, NetId net, bool core) noexcept {
+void mark(GridCell& c, NetId net, bool core, bool through) noexcept {
     if (!net.valid()) {  // pad χωρίς net: σκέτο εμπόδιο
         c.set(CellFlag::Obstacle);
         return;
@@ -94,6 +95,7 @@ void mark(GridCell& c, NetId net, bool core) noexcept {
     if (core) c.set(CellFlag::Pin);
     if (!c.owner.valid()) c.owner = net;
     else if (c.owner != net) c.set(CellFlag::Obstacle);  // δύο nets διεκδικούν τον κόμβο
+    if (core && through && c.owner == net) c.set(CellFlag::ThroughHole);
 }
 
 /// @brief Calls fn(x, y) for every node whose centre is inside shape ⊕ e
@@ -221,12 +223,13 @@ RoutingGrid GridBuilder::build() const {
 
     // 2. Pads: πρώτα clearance και core σε κάθε layer του pad.
     for (const Pad& pad : b.pads()) {
+        const bool through = pad.is_through_hole();
         for (std::size_t z = 0; z < L; ++z) {
             if (!pad.on_layer(LayerId::from_index(z))) continue;
             for_each_covered(xf, g, pad.shape, pad_e,
-                             [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, false); });
+                             [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, false, through); });
             for_each_covered(xf, g, pad.shape, 0,
-                             [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, true); });
+                             [&](Wide x, Wide y) { mark(g.at(at(x, y, z)), pad.net, true, through); });
         }
         // Via: ένα via πιάνει όλα τα layers, άρα η απαγόρευση ισχύει παντού.
         for_each_covered(xf, g, pad.shape, via_e, [&](Wide x, Wide y) {
@@ -245,8 +248,10 @@ RoutingGrid GridBuilder::build() const {
             GridCell& c = g.at(at(x, y, z));
             c.set(CellFlag::Pin);
             if (pad.net.valid()) {
+                if (c.owner != pad.net) c.clear(CellFlag::ThroughHole);  // οπή άλλου net
                 c.owner = pad.net;
                 c.clear(CellFlag::Obstacle);
+                if (pad.is_through_hole()) c.set(CellFlag::ThroughHole);
             }
             if (first) rg.pad_access[pad.id.index()] = g.index(at(x, y, z));
             first = false;

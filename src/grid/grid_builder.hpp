@@ -27,7 +27,10 @@
 // the board edge cannot cause underflow.
 //
 // ─── Marking rules (per layer of the pad) ────────────────────────────────────
-//   core (nodes on the copper):          flag Pin, owner = pad's net
+//   core (nodes on the copper):          flag Pin, owner = pad's net; plus
+//     ThroughHole if the pad is on several layers. Only there may a route
+//     change layer without a via: two SMD pads of one net on opposite sides
+//     have Pin on both layers, but no hole between them.
 //   clearance (pad ⊕ e, outside core):   owner = pad's net
 //   same node claimed by different nets: Obstacle (nobody may pass)
 //   pad without a net:                   core and clearance = Obstacle

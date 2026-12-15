@@ -226,7 +226,7 @@ if(PCB_BUILD_TESTS)
 
   pcb_add_test(model_compile_check src/model/model_compile_check.cpp pcb_core     LABELS unit)
   pcb_add_test(dsn_parser_test     tests/dsn_parser_test.cpp         pcb_core     LABELS unit)
-  pcb_add_test(grid_test           tests/grid_test.cpp               pcb_core     LABELS unit)
+  pcb_add_test(grid_test           tests/grid_test.cpp               pipeline_core LABELS unit)
   pcb_add_test(router_test         tests/router_test.cpp             router_core  LABELS unit)
   pcb_add_test(spice_parser_test   tests/spice_parser_test.cpp       router_core  LABELS unit)
   pcb_add_test(footprint_test      tests/footprint_test.cpp          router_core  LABELS unit)

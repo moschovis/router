@@ -10,8 +10,6 @@
 
 namespace pcb::ses {
 
-using grid::CellFlag;
-using grid::CellIndex;
 using grid::GridPos;
 
 namespace {
@@ -25,13 +23,6 @@ Wide to_units(Coord v) noexcept { return floor_div(2 * v + kNmPerUnit, 2 * kNmPe
 /// @return Euclidean length of a segment in nm.
 double seg_len(Point a, Point b) noexcept {
     return std::hypot(static_cast<double>(a.x - b.x), static_cast<double>(a.y - b.y));
-}
-
-/// @brief Layer change inside a through-hole pin of the same net: the hole connects.
-bool through_pin(const grid::Grid3D& g, CellIndex a, CellIndex b, NetId net) noexcept {
-    const auto& ca = g.at(a);
-    const auto& cb = g.at(b);
-    return ca.has(CellFlag::Pin) && cb.has(CellFlag::Pin) && ca.owner == net && cb.owner == net;
 }
 
 }  // namespace
@@ -60,7 +51,7 @@ NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& 
             const GridPos p = g.pos(seg[k - 1]), q = g.pos(seg[k]);
             const Point   qn = rg.xf.to_nm(q);
             if (p.layer != q.layer) {
-                if (!through_pin(g, seg[k - 1], seg[k], route.net)) out.vias.push_back(qn);
+                if (!router::through_pin_hop(g, seg[k - 1], seg[k], route.net)) out.vias.push_back(qn);
                 flush();
                 cur = WirePath{q.layer, {qn}};
                 dir_x = dir_y = 0;
