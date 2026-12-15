@@ -2,6 +2,8 @@
 #include "app/pipeline.hpp"
 #include "dsn/dsn_lexer.hpp"
 #include "export/ses_exporter.hpp"
+#include "grid/grid_builder.hpp"
+#include "router/pathfinder.hpp"
 #include "sexpr.hpp"
 
 #include <algorithm>
@@ -160,6 +162,44 @@ static void test_mounting_hole() {
     CHECK(segments > 2);
 }
 
+// Ten nets between pads on a 1.27 mm lattice. The default negotiation ends with
+// conflicts after all its iterations although a solution exists; the
+// slow one, which the pipeline then tries, finds the solution.
+static void test_negotiation_deadlock() {
+    constexpr int kPads[][2] = {  // lattice x, y; two pads per net
+        {3, 1}, {4, 4}, {5, 5}, {1, 6}, {5, 1}, {6, 6}, {1, 2}, {5, 3}, {6, 5}, {1, 1},
+        {3, 3}, {4, 6}, {3, 4}, {4, 2}, {6, 2}, {1, 3}, {4, 1}, {2, 1}, {5, 4}, {2, 3}};
+    std::string places, nets;
+    Board b{Box::from_corners({0, 0}, {mm(8.89), mm(8.89)})};
+    b.add_layer("F.Cu", Direction::Horizontal);
+    b.add_layer("B.Cu", Direction::Vertical);
+    for (std::size_t i = 0; i < std::size(kPads); ++i) {
+        const std::string n = std::to_string(i / 2), ref = "P" + std::to_string(i);
+        const int x = 1270 * kPads[i][0], y = 1270 * kPads[i][1];
+        places += "(place " + ref + " " + std::to_string(x) + " " + std::to_string(y) + " front 0)";
+        nets += i % 2 == 0 ? "(net N" + n + " (pins " + ref + "-1" : " " + ref + "-1))";
+        Pad p;
+        p.pin = {ref, "1"};
+        p.position = {x * 1000, y * 1000};
+        p.shape = Box{p.position, p.position}.inflated(mm(0.3));
+        p.layers = LayerMask::single(LayerId{0});
+        p.net = i % 2 == 0 ? b.add_net("N" + n) : *b.find_net("N" + n);
+        b.add_pad(std::move(p));
+    }
+    grid::RoutingGrid rg = grid::GridBuilder{b}.build();
+    const router::RouteResult plain = router::PathFinder{b, rg}.run();
+    CHECK(plain.unroutable.empty() && plain.conflicts > 0);  // else this board tests nothing
+
+    std::ostringstream out;
+    const app::PipelineResult r = app::run_pipeline(
+        "(pcb x (unit um) (structure (layer F.Cu) (layer B.Cu) (boundary (rect pcb 0 0 8890 8890))"
+        " (rule (width 250) (clearance 200)))"
+        " (placement (component One " + places + "))"
+        " (library (image One (pin S 1 0 0)) (padstack S (shape (rect F.Cu -300 -300 300 300))))"
+        " (network " + nets + "))", out);
+    CHECK(r.nets_total == 10 && r.complete());
+}
+
 static void test_end_to_end() {
     std::ostringstream out;
     app::PipelineOptions opt;
@@ -257,6 +297,7 @@ int main() {
     test_end_to_end();
     test_net_classes();
     test_mounting_hole();
+    test_negotiation_deadlock();
     test_invalid_dsn();
     if (failures == 0) std::printf("e2e_test: all tests passed\n");
     return failures == 0 ? 0 : 1;

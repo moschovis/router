@@ -191,10 +191,12 @@ boards/     sample boards
 - **Layers and rules:** two-layer boards are the tested case. Net classes set the
   track width per net, but the whole board is spaced for the strictest class. If that does not
   fit, the default width and clearance are used and a warning is printed.
-- **Copper text and graphics:** KiCad does not export them to the DSN, so the router can cross them.
-- **Real boards:** eight 2-layer demo boards of KiCad 10 were stripped and rerouted. Seven came back
-  complete with no new errors in KiCad's DRC (up to 110 nets; seconds for most, minutes for the
-  largest). The fine-pitch USB hub (StickHub) still ends with conflicts.
+- **Copper text, graphics and bare solder mask openings:** KiCad does not export them to the DSN,
+  so the router can cross them.
+- **Real boards:** eight 2-layer demo boards of KiCad 10 were stripped and rerouted. All came back
+  with every net connected and no shorts or clearance errors in KiCad's DRC (up to 110 nets;
+  seconds for most, 3 to 9 minutes for the two hardest). Seven have no new DRC errors at all; the
+  fine-pitch USB hub (StickHub) has four solder mask bridges.
 
 ## Roadmap
 

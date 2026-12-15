@@ -41,6 +41,7 @@
 #include "router/occupancy.hpp"
 #include "router/route.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -62,6 +63,27 @@ struct PathFinderOptions {
     /// Give up at once if a net cannot be routed at all. For callers that will
     /// retry with other rules and only need a complete result.
     bool          stop_if_unroutable = false;
+
+    /// @brief A slow negotiation for boards on which the default one ends with
+    ///        conflicts. The default prices grow about 2.2 times per iteration:
+    ///        good for speed, but after some 20 iterations they dwarf the
+    ///        length of any detour, and two nets at a bottleneck keep choosing
+    ///        the same least bad overlap. Here the present price rises by 5 %
+    ///        and the history linearly, so nets that only pass through the
+    ///        bottleneck have time to move away. No direction bias and cheap
+    ///        vias open more ways round.
+    /// @return These options with that schedule and four times the iterations.
+    [[nodiscard]] PathFinderOptions patient() const {
+        PathFinderOptions o = *this;
+        o.max_iterations = 4 * max_iterations;
+        o.present_initial = 0.5f;
+        o.present_growth = 1.05f;
+        o.history_increment = 3;
+        o.history_growth = 1.0f;
+        o.costs.wrong_way = std::min(o.costs.wrong_way, 1.0f);
+        o.costs.via = std::min(o.costs.via, 10.0f);
+        return o;
+    }
 };
 
 /// @brief Negotiated-congestion router over a RoutingGrid.

@@ -73,11 +73,11 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
     add_rules(parsed.default_rules.track_width, parsed.default_rules.clearance);
 
     std::optional<Attempt> best;
-    for (std::size_t k = 0; k < rule_sets.size(); ++k) {
+    const auto attempt = [&](const DesignRules& rules, const router::PathFinderOptions& popt) {
         // 2. Grid + clearance
         t0 = Clock::now();
         Attempt a{parsed.board, nullptr, {}, {}};
-        a.board.rules() = rule_sets[k];
+        a.board.rules() = rules;
         grid::GridOptions gopt;
         gopt.step = opt.grid_step;
         a.rg = std::make_unique<grid::RoutingGrid>(grid::GridBuilder{a.board, gopt}.build());
@@ -85,12 +85,6 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
 
         // 3. Routing
         t0 = Clock::now();
-        router::PathFinderOptions popt;
-        popt.max_iterations =
-            k + 1 < rule_sets.size() ? std::min(opt.max_iterations, kStrictIterations) : opt.max_iterations;
-        popt.costs.wrong_way = opt.wrong_way;
-        popt.costs.via = opt.via_cost;
-        popt.stop_if_unroutable = k + 1 < rule_sets.size();
         router::PathFinder pf{a.board, *a.rg, popt};
         a.routed = pf.run();
         res.times.route_ms += ms_since(t0);
@@ -104,8 +98,19 @@ PipelineResult run_pipeline(std::string_view dsn_text, std::ostream& ses_out,
         }
         res.times.optimize_ms += ms_since(t0);
         if (!best || a.better_than(*best)) best.emplace(std::move(a));
-        if (best->complete()) break;
+        return best->complete();
+    };
+    router::PathFinderOptions popt;
+    popt.costs.wrong_way = opt.wrong_way;
+    popt.costs.via = opt.via_cost;
+    for (std::size_t k = 0; k < rule_sets.size(); ++k) {
+        const bool last = k + 1 == rule_sets.size();
+        popt.max_iterations = last ? opt.max_iterations : std::min(opt.max_iterations, kStrictIterations);
+        popt.stop_if_unroutable = !last;
+        if (attempt(rule_sets[k], popt)) break;
     }
+    // Every net has a path, only not all at once: negotiate again, slowly.
+    if (!best->complete() && best->routed.unroutable.empty()) (void)attempt(rule_sets.back(), popt.patient());
     Board& board = best->board;
     const grid::RoutingGrid& rg = *best->rg;
     const router::RouteResult& routed = best->routed;
