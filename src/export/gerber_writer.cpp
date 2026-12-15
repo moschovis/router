@@ -160,9 +160,9 @@ Coord GerberWriter::text_width(std::string_view text, Coord height_nm) noexcept 
     return static_cast<Coord>(text.size()) * 6 * unit - 2 * unit;
 }
 
-void GerberWriter::text(int d, Point origin, Coord height_nm, std::string_view text) {
+void GerberWriter::text(int d, Point origin, Coord height_nm, std::string_view text, bool vertical) {
     const Coord unit = height_nm / 6;  // one font unit; a cell is 4 units + 2 spacing
-    Coord x0 = origin.x;
+    Coord along = 0;
     for (const char raw : text) {
         const std::string_view g = glyph(normalise(raw));
         std::vector<Point> stroke;
@@ -174,10 +174,11 @@ void GerberWriter::text(int d, Point origin, Coord height_nm, std::string_view t
                 continue;
             }
             if (g[i] == ',') continue;
-            stroke.push_back({x0 + (g[i] - '0') * unit, origin.y + (g[i + 1] - '0') * unit});
+            const Coord u = along + (g[i] - '0') * unit, v = (g[i + 1] - '0') * unit;
+            stroke.push_back(vertical ? Point{origin.x - v, origin.y + u} : Point{origin.x + u, origin.y + v});
             ++i;
         }
-        x0 += 6 * unit;
+        along += 6 * unit;
     }
 }
 

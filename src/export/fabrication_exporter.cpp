@@ -25,10 +25,11 @@ namespace {
     return {b.min, Point{b.max.x, b.min.y}, b.max, Point{b.min.x, b.max.y}, b.min};
 }
 
-/// Component body outline in the board frame: rotate about pad 1, translate.
-[[nodiscard]] Box body_box(const placer::PlacedComponent& c) {
-    const Box r = placer::rotate_box(c.footprint().body, placer::to_footprint_rotation(c.rotation));
-    return {r.min + c.origin, r.max + c.origin};
+/// The Gerber font has no "µ" (U+00B5, U+03BC): print "u" instead.
+[[nodiscard]] std::string gerber_text(std::string text) {
+    for (const std::string_view mu : {"\xC2\xB5", "\xCE\xBC"})
+        for (std::size_t at; (at = text.find(mu)) != std::string::npos;) text.replace(at, mu.size(), "u");
+    return text;
 }
 
 [[nodiscard]] Coord jumper_land(const router::WireJumper& j, const footprint::DesignRules& rules) {
@@ -182,52 +183,25 @@ std::string FabricationExporter::edge_cuts(const placer::PlacedBoard& placed) {
 }
 
 std::string FabricationExporter::silkscreen(const placer::PlacedBoard& placed,
-                                            const std::vector<router::WireJumper>& jumpers) {
+                                            const std::vector<router::WireJumper>& jumpers,
+                                            const footprint::DesignRules& rules, int copper_layer_count) {
     GerberWriter g{"Legend,Top", "F.Silkscreen component side legend"};
-    const int line = g.circle_aperture(kSilkStrokeNm);
-    const Coord h = kSilkTextHeightNm, gap = 400'000, margin = 200'000;
-    // Keeps a label inside the board: x clamped, flipped below if no room above.
-    const auto place_label = [&](std::string_view text, Coord cx, Coord above_y, Coord below_y) {
-        const Coord w = GerberWriter::text_width(text, h);
-        const Coord x = std::clamp(cx - w / 2, margin, std::max(margin, placed.width_nm - margin - w));
-        Coord y = above_y + gap;
-        if (y + h > placed.height_nm - margin) y = std::max(margin, below_y - gap - h);
-        g.text(line, {x, y}, h, text);
+    const auto label = [&](const SilkLabel& l) {
+        if (!l.on_silk) return;
+        const std::string text = gerber_text(l.text);
+        const Coord w = GerberWriter::text_width(text, l.height);
+        const Point origin = l.vertical ? Point{l.centre.x + l.height / 2, l.centre.y - w / 2}
+                                        : Point{l.centre.x - w / 2, l.centre.y - l.height / 2};
+        g.text(g.circle_aperture(silk_text_stroke(l.height)), origin, l.height, text, l.vertical);
     };
-
-    for (const placer::PlacedComponent& c : placed.components) {
-        const Box body = body_box(c);
-        const auto loop = rect_loop(body);
-        g.draw(line, loop);
-        // Polarity: a dot just outside the body corner nearest to the square pad.
-        const footprint::FootprintDef& fp = c.footprint();
-        const std::vector<Point> pos = c.absolute_pad_positions();
-        for (std::size_t i = 0; i < fp.pads.size(); ++i) {
-            if (!fp.pads[i].is_pin1_square) continue;
-            const Point p = pos[i];
-            const Coord cx = (p.x - body.min.x <= body.max.x - p.x) ? body.min.x - 500'000 : body.max.x + 500'000;
-            const Coord cy = (p.y - body.min.y <= body.max.y - p.y) ? body.min.y - 500'000 : body.max.y + 500'000;
-            g.circle(line, {cx, cy}, 200'000);
+    const SilkLayout layout = layout_silkscreen(placed, rules, jumpers, copper_layer_count);
+    for (const auto* group : {&layout.components, &layout.jumpers, &layout.holes})
+        for (const SilkPart& p : *group) {
+            for (const SilkLine& l : p.lines) g.draw(g.circle_aperture(l.width), std::array<Point, 2>{l.a, l.b});
+            for (const Disk& d : p.circles) g.circle(g.circle_aperture(kSilkStrokeNm), d.center, d.radius);
+            label(p.reference);
+            label(p.value);
         }
-        const std::string& label = c.component.silkscreen_label.empty() ? c.component.ref : c.component.silkscreen_label;
-        place_label(label, (body.min.x + body.max.x) / 2, body.max.y, body.min.y);
-    }
-    // Wire jumpers: the bridge as seen from the component side, plus its ref.
-    const int wire = g.circle_aperture(kJumperSilkStrokeNm);
-    for (const router::WireJumper& j : jumpers) {
-        const std::array<Point, 2> seg{j.pad1, j.pad2};
-        g.draw(wire, seg);
-        const Point mid{(j.pad1.x + j.pad2.x) / 2, (j.pad1.y + j.pad2.y) / 2};
-        if (j.is_horizontal) {
-            place_label(j.ref, mid.x, mid.y + 300'000, mid.y - 300'000);
-        } else {
-            const Coord x = std::min(mid.x + 700'000, placed.width_nm - margin - GerberWriter::text_width(j.ref, h));
-            g.text(line, {x, mid.y - h / 2}, h, j.ref);
-        }
-    }
-    // M3 mounting holes: washer / screw-head circle.
-    for (std::size_t k = 0; k < placed.mounting_hole_count && k < placed.keepouts.size(); ++k)
-        g.circle(line, placed.keepouts[k].center, placed.keepouts[k].radius);
     return g.str();
 }
 
@@ -275,7 +249,7 @@ bool FabricationExporter::export_package(const std::string& output_dir, const pl
         bool ok = write_file(dir / "B_Cu.gbr", bottom_copper(placed, paths, pour, rules, jumpers, copper_layer_count));
         if (copper_layer_count == 2) ok = write_file(dir / "F_Cu.gbr", top_copper(placed, paths, rules)) && ok;
         ok = write_file(dir / "Edge_Cuts.gbr", edge_cuts(placed)) && ok;
-        ok = write_file(dir / "F_Silkscreen.gbr", silkscreen(placed, jumpers)) && ok;
+        ok = write_file(dir / "F_Silkscreen.gbr", silkscreen(placed, jumpers, rules, copper_layer_count)) && ok;
         ok = write_file(dir / "drill.drl", drill(placed, jumpers, paths, rules).str()) && ok;
         return ok;
     } catch (const std::exception&) {

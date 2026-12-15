@@ -635,6 +635,20 @@ void test_unknown_opamp_package() {
     CHECK(!noted("LM741") && !noted("TL072") && !noted("LT1001") && !noted("OPA2134") && !noted(""));
 }
 
+// The value printed on the board: the part number, never only the package.
+void test_printed_value() {
+    const auto value = [](std::string_view symbol, std::string_view given) {
+        return comp(ComponentMapper{}.map(named_ic(symbol, given, {"In+", "In-", "V+", "V-", "OUT"})), "U1").value;
+    };
+    CHECK(value("OpAmps\\OP177A", "") == "OP177A");
+    CHECK(value("TLC2274", "") == "TLC2274");
+    CHECK(value("Opamps\\opamp2", "TL072") == "TL072");
+    CHECK(value("OpAmps\\UniversalOpAmp", "") == "OPAMP" && value("Opamps\\opamp", "") == "OPAMP");
+    // A generic op-amp cannot be bought: say so.
+    CHECK(has_warning(ComponentMapper{}.map(parse_asc(one_opamp(""))), "U1", "not a real part"));
+    CHECK(!has_warning(ComponentMapper{}.map(parse_asc(one_opamp("LM741"))), "U1", "not a real part"));
+}
+
 // h) Part of a quad, supply pins wired on one unit only (any unit).
 void test_partial_multi_unit() {
     for (const bool first : {true, false}) {
@@ -663,6 +677,7 @@ int main() {
     test_tlc_packages();
     test_lm386();
     test_unknown_opamp_package();
+    test_printed_value();
     test_student_parts();
     test_generic_ic();
     test_partial_multi_unit();

@@ -293,6 +293,15 @@ void test_gerber_syntax() {
 // ---------------------------------------------------------------------------
 // 2. Ground pour polygon integrity
 // ---------------------------------------------------------------------------
+/// Vertical text is the horizontal one turned 90° counter-clockwise.
+void test_vertical_text() {
+    pcb::exporter::GerberWriter across{"Legend,Top"}, up{"Legend,Top"};
+    across.text(across.circle_aperture(150'000), {0, 0}, 600'000, "L");  // "06,00,40": down, then right
+    up.text(up.circle_aperture(150'000), {0, 0}, 600'000, "L", true);
+    CHECK(across.str().find("X0Y600000D02*\nX0Y0D01*\nX400000Y0D01*\n") != std::string::npos);
+    CHECK(up.str().find("X-600000Y0D02*\nX0Y0D01*\nX0Y400000D01*\n") != std::string::npos);
+}
+
 void test_pour_regions() {
     // Synthetic raster: an L shape + a separate square, odd step (exactness of s/2).
     pcb::plane::PourRaster r;
@@ -431,7 +440,7 @@ void test_package() {
     // Files on disk == in-memory layers (nothing lost in I/O, LF line ends).
     CHECK(cu == FabricationExporter::bottom_copper(a.placed, a.routed.bottom_layer_paths, a.pour, kLab, a.routed.jumpers));
     CHECK(ec == FabricationExporter::edge_cuts(a.placed));
-    CHECK(sk == FabricationExporter::silkscreen(a.placed, a.routed.jumpers));
+    CHECK(sk == FabricationExporter::silkscreen(a.placed, a.routed.jumpers, kLab));
     CHECK(dr == FabricationExporter::drill(a.placed, a.routed.jumpers).str());
     CHECK(cu.find('\r') == std::string::npos);
 
@@ -449,7 +458,7 @@ void test_package() {
         for (const auto& pd : comp.footprint().pads) squares += pd.is_pin1_square ? 1 : 0;
     CHECK(s.arcs == static_cast<int>(4 + squares));
     CHECK(s.draws > static_cast<int>(4 * a.placed.components.size() + a.routed.jumpers.size()));
-    CHECK(sk.find("%ADD11C,0.300000*%") != std::string::npos);  // jumper wire graphic
+    CHECK(sk.find("C,0.300000*%") != std::string::npos);  // jumper wire graphic
     CHECK(dr.find("T02C3.200") != std::string::npos && dr.rfind("M30\n") == dr.size() - 4);
     // Every silkscreen coordinate lies on the board.
     bool on_board = true;
@@ -544,6 +553,7 @@ void test_two_layer_package() {
 
 int main() {
     test_gerber_syntax();
+    test_vertical_text();
     test_pour_regions();
     test_drill();
     test_package();

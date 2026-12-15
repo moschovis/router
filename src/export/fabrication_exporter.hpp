@@ -13,8 +13,10 @@
 //     because the router and the pour engine already enforced clearances.
 //   * Edge_Cuts.gbr — the board rectangle (0,0)–(width,height), 0.15 mm stroke.
 //   * F_Silkscreen.gbr — legend on the component side: body outlines,
-//     polarity dots, "REF: VALUE" labels, wire jumper bridges with their
-//     refs, and the M3 mounting-hole washer circles.
+//     polarity dots, reference and value labels, wire jumper bridges with
+//     their refs, and the M3 mounting-hole circles. Where each item goes is
+//     decided by layout_silkscreen() (export/silkscreen.hpp), which keeps the
+//     legend off pads, other legend and the board edge.
 //   * F_Cu.gbr — 2-layer boards only: every plated pad (THT pads have
 //     copper on both sides), every F.Cu track and every via ring.
 //   * drill.drl — every hole: component leads, jumper holes, vias, M3 holes.
@@ -58,11 +60,12 @@
 // Callers / dependencies
 //   Tests, gui/gui_state (1- and 2-layer runs). Depends on placer/placer_types.hpp,
 //   router/board_bridge.hpp, router/wire_jumper.hpp, plane/ground_pour.hpp,
-//   export/gerber_writer.hpp, export/drill_writer.hpp.
+//   export/gerber_writer.hpp, export/drill_writer.hpp, export/silkscreen.hpp.
 #pragma once
 
 #include "export/drill_writer.hpp"
 #include "export/gerber_writer.hpp"
+#include "export/silkscreen.hpp"
 #include "footprint/design_rules.hpp"
 #include "placer/placer_types.hpp"
 #include "plane/ground_pour.hpp"
@@ -75,9 +78,6 @@
 namespace pcb::exporter {
 
 inline constexpr Coord kOutlineStrokeNm = 150'000;  ///< Edge_Cuts line width
-inline constexpr Coord kSilkStrokeNm = 150'000;     ///< silkscreen line width
-inline constexpr Coord kSilkTextHeightNm = 1'000'000;
-inline constexpr Coord kJumperSilkStrokeNm = 300'000;  ///< drawn wire bridge
 
 /// @brief Writes the fabrication package.
 class FabricationExporter {
@@ -115,9 +115,10 @@ public:
                                                 const footprint::DesignRules& rules);
     /// @return The Edge_Cuts.gbr contents.
     [[nodiscard]] static std::string edge_cuts(const placer::PlacedBoard& placed);
-    /// @return The F_Silkscreen.gbr contents.
+    /// @return The F_Silkscreen.gbr contents (see layout_silkscreen()).
     [[nodiscard]] static std::string silkscreen(const placer::PlacedBoard& placed,
-                                                const std::vector<router::WireJumper>& jumpers);
+                                                const std::vector<router::WireJumper>& jumpers,
+                                                const footprint::DesignRules& rules, int copper_layer_count = 1);
     /// @return All holes of the board (call str() for drill.drl).
     [[nodiscard]] static DrillWriter drill(const placer::PlacedBoard& placed,
                                            const std::vector<router::WireJumper>& jumpers);

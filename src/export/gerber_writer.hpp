@@ -87,8 +87,9 @@ public:
     /// @brief Strokes `text` with aperture `d`; the cell of each character is
     ///        `height_nm` tall and 4/6 of that wide plus 2/6 spacing, the
     ///        string's bottom-left corner at `origin`. Unknown characters
-    ///        are drawn as '?'. O(characters).
-    void text(int d, Point origin, Coord height_nm, std::string_view text);
+    ///        are drawn as '?'. `vertical`: turned 90° counter-clockwise about
+    ///        `origin`, so it reads bottom to top. O(characters).
+    void text(int d, Point origin, Coord height_nm, std::string_view text, bool vertical = false);
     /// @return Stroked width of `text` at `height_nm` (nm). O(1).
     [[nodiscard]] static Coord text_width(std::string_view text, Coord height_nm) noexcept;
 

@@ -270,7 +270,7 @@ void check_header(const Node& root, const pcb::placer::PlacedBoard& placed) {
                 table[l.kids[0].atom] = l.kids[1].atom;
                 if (l.kids.size() >= 4) user[l.kids[0].atom] = l.kids[3].atom;
             }
-    CHECK(table.size() == 7);
+    CHECK(table.size() == 8 && table["49"] == "F.Fab");
     CHECK(table["0"] == "F.Cu" && table["31"] == "B.Cu" && table["44"] == "Edge.Cuts");
     CHECK(table["36"] == "B.SilkS" && user["36"] == "B.Silkscreen");
     CHECK(table["37"] == "F.SilkS" && user["37"] == "F.Silkscreen");
@@ -340,7 +340,7 @@ void check_parity(const std::string& text, const pcb::placer::PlacedBoard& place
     for (const Node* fp : root->children("footprint")) {
         by_ref[fp_text(*fp, "reference")] = fp;
         CHECK(str(fp->child("layer")) == "F.Cu");
-        if (str(fp) == "MountingHole:MountingHole_3.2mm_M3") {
+        if (str(fp) == "MountingHole_3.2mm_M3") {
             ++holes;
             const Node* pad = fp->child("pad");
             CHECK(pad && str(pad, 2) == "np_thru_hole" && str(pad->child("drill")) == "3.200000");
@@ -360,10 +360,10 @@ void check_parity(const std::string& text, const pcb::placer::PlacedBoard& place
         const Node* at = fp.child("at");
         CHECK(xy(at) == to_kicad(c.origin, placed.height_nm));
         CHECK(at && at->kids.size() == 4 && at->kids[3].atom == std::to_string(pcb::placer::degrees(c.rotation)));
-        // Body outline: four silkscreen lines.
+        // Body outline: one silkscreen line per side, unless a side is cut.
         std::size_t silk = 0;
         for (const Node* ln : fp.children("fp_line")) silk += str(ln->child("layer")) == "F.SilkS" ? 1 : 0;
-        CHECK(silk == 4);
+        CHECK(silk >= 2);
 
         const auto& defs = c.footprint().pads;
         const auto pos = c.absolute_pad_positions();
@@ -439,10 +439,11 @@ void test_single_sided() {
     }
     CHECK(root->children("via").empty());
 
-    // Jumpers: footprint per jumper, wire on F.SilkS 0.20 mm from pad1 to pad2.
+    // Jumpers: footprint per jumper, wire on F.Fab 0.20 mm from pad1 to pad2,
+    // and on F.SilkS between the pads.
     std::map<std::string, const Node*> jfp;
     for (const Node* fp : root->children("footprint"))
-        if (str(fp) == "junior_circuits:WireJumper") jfp[fp_text(*fp, "reference")] = fp;
+        if (str(fp) == "WireJumper") jfp[fp_text(*fp, "reference")] = fp;
     CHECK(jfp.size() == b.routed.jumpers.size());
     std::set<Point> holes;
     std::size_t jpads = 0;
@@ -454,10 +455,10 @@ void test_single_sided() {
         const Point o = xy(fp.child("at"));
         CHECK(o == to_kicad(j.pad1, b.placed.height_nm));
         const auto lines = fp.children("fp_line");
-        CHECK(lines.size() == 1);
+        CHECK(lines.size() == 2 && str(lines[1]->child("layer")) == "F.SilkS");
         if (!lines.empty()) {
             const Node& ln = *lines[0];
-            CHECK(str(ln.child("layer")) == "F.SilkS");
+            CHECK(str(ln.child("layer")) == "F.Fab");
             const Node* stroke = ln.child("stroke");
             CHECK(stroke && str(stroke->child("width")) == "0.200000");
             const Point s = xy(ln.child("start")), e = xy(ln.child("end"));

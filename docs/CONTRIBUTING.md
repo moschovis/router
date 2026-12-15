@@ -22,6 +22,7 @@ plus SOIC-8 / SOIC-14 surface-mount op-amps since Phase 6B), fully offline. It i
 | 6B    | Recursive `.asy` discovery + op-amp name fallback, zero-pin IC guard, SOIC-8/SOIC-14 SMD op-amps (footprints, pinouts, 0.127 mm router grid, single-layer lands in router/DRC/Gerber/drill/KiCad/canvas) | `src/spice/asc_parser.*`, `src/footprint/`, `src/router/board_bridge.*`, `src/router/drc_checker.*`, `src/export/`, `src/gui/` | done |
 | 6C    | Student schematics: crash-free review table + "Confirm All Suggested", load errors, more LTspice symbols and part families (555, regulators, optocouplers, comparators, transistors by lead name, generic N-pin ICs), partial multi-unit ICs, decoupling capacitors placed at their IC supply pins, connectors balanced over four edges | `src/gui/`, `src/spice/asc_parser.*`, `src/spice/part_names.*`, `src/footprint/`, `src/placer/decoupling.*`, `src/placer/`, `tests/student_circuits_test.cpp`, `tests/asc_builder.hpp` | done |
 | 6D    | Verified circuits: 17 reference circuits checked pad by pad against datasheet tables in the written `.kicad_pcb`, LM386 / AD8221-type / more dual and quad op-amp pinouts; autorouter on real KiCad boards: net classes, keepouts and mounting holes, pads at odd angles | `tests/verified_circuits_test.cpp`, `src/footprint/component_mapper.*`, `src/dsn/`, `src/grid/`, `src/app/pipeline.*`, `src/export/ses_exporter.cpp` | done |
+| 6E    | Readable silkscreen: outlines and labels kept off pads, other legend and the board edge, one layout for KiCad and Gerber, IC part numbers instead of package names | `src/export/silkscreen.*`, `src/export/`, `src/footprint/component_mapper.*` | done |
 
 ## Quality standard (required for every commit, and for Phases 3 to 6)
 
@@ -129,6 +130,11 @@ Phase-specific topics that must be documented this way:
   - when a pad uses its convex hull instead of its bounding box, and which node
     a crowded SMD pad is entered at;
   - what KiCad's DSN does not contain (copper text, copper graphics).
+- **Phase 6E (Silkscreen):**
+  - the order in which items claim room (pads, wires, outlines, dots,
+    references, values) and why references come first;
+  - what happens to a label without room (F.Fab in KiCad, not in the Gerber);
+  - why vias are not obstacles (tented).
 
 ### 3. Zero warnings, all tests passing
 

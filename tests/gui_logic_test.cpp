@@ -481,7 +481,7 @@ void test_deadlock(const fs::path& dir) {
         check_kicad(s.outputs.kicad_pcb, 0, true);
         CHECK(s.outputs.fabrication_written);
         check_package(s.outputs.fabrication_dir, false);
-        CHECK(slurp(s.outputs.kicad_pcb).find("junior_circuits:WireJumper") != std::string::npos);
+        CHECK(slurp(s.outputs.kicad_pcb).find("WireJumper") != std::string::npos);
         // Every log line carries a "[HH:MM:SS] " timestamp.
         bool stamped = true;
         for (const std::string& l : s.log_messages) stamped &= l.size() > 11 && l[0] == '[' && l[3] == ':' && l[9] == ']';

@@ -9,6 +9,7 @@
 
 #include "export/fabrication_exporter.hpp"
 #include "export/gerber_writer.hpp"
+#include "export/silkscreen.hpp"
 #include "footprint/footprint_db.hpp"
 
 #include <algorithm>
@@ -40,6 +41,11 @@ public:
     // KiCad applies the footprint rotation itself (see header).
     [[nodiscard]] static std::string local_xy(Point p) { return format_mm6(p.x) + " " + format_mm6(-p.y); }
     [[nodiscard]] static std::string mm(Coord v) { return format_mm6(v); }
+    /// Board point -> unrotated footprint frame (the inverse of the placement).
+    [[nodiscard]] static Point to_local(Point p, Point origin, placer::Rotation90 turn) {
+        const Point d = p - origin;
+        return turn == placer::Rotation90::Deg0 ? d : Point{d.y, -d.x};
+    }
 
     // -- Nets -----------------------------------------------------------------
     /// KiCad net names must be unique: a repeated or empty name gets the
@@ -72,17 +78,29 @@ public:
     }
 
     // -- Graphics -------------------------------------------------------------
-    void fp_text(std::string_view kind, std::string_view text, Coord dy_local) {
-        out += "    (fp_text " + std::string{kind} + " " + KiCadPcbWriter::quote(text) + " (at 0 " + mm(dy_local) +
-               ") (layer \"F.SilkS\")\n      (effects (font (size 1 1) (thickness 0.15))))\n";
+    /// A label; one without room on the silkscreen goes to the assembly layer.
+    void fp_text(std::string_view kind, const SilkLabel& l, Point origin, placer::Rotation90 turn) {
+        out += "    (fp_text " + std::string{kind} + " " + KiCadPcbWriter::quote(l.text) + " (at " +
+               local_xy(to_local(l.centre, origin, turn)) + (l.vertical ? " 90" : " 0") + ") (layer \"" +
+               (l.on_silk ? "F.SilkS" : "F.Fab") + "\")\n      (effects (font (size " + mm(l.height) + " " +
+               mm(l.height) + ") (thickness " + mm(silk_text_stroke(l.height)) + "))))\n";
     }
-    void fp_line(Point a, Point b, Coord width) {
+    void fp_line(Point a, Point b, Coord width, std::string_view layer = "F.SilkS") {
         out += "    (fp_line (start " + local_xy(a) + ") (end " + local_xy(b) + ") (stroke (width " + mm(width) +
-               ") (type solid)) (layer \"F.SilkS\"))\n";
+               ") (type solid)) (layer \"" + std::string{layer} + "\"))\n";
+    }
+    /// Outline and dots of a laid out part.
+    void graphics(const SilkPart& p, Point origin, placer::Rotation90 turn) {
+        for (const SilkLine& l : p.lines) fp_line(to_local(l.a, origin, turn), to_local(l.b, origin, turn), l.width);
+        for (const Disk& d : p.circles) {
+            const Point c = to_local(d.center, origin, turn);
+            out += "    (fp_circle (center " + local_xy(c) + ") (end " + local_xy({c.x + d.radius, c.y}) +
+                   ") (stroke (width " + mm(kSilkStrokeNm) + ") (type solid)) (fill none) (layer \"F.SilkS\"))\n";
+        }
     }
 
     // -- Footprints -----------------------------------------------------------
-    void component(const placer::PlacedComponent& c) {
+    void component(const placer::PlacedComponent& c, const SilkPart& silk) {
         const footprint::FootprintDef& fp = c.footprint();  // throws PlacerError if unresolved
         const int deg = placer::degrees(c.rotation);
         const std::string rot = " " + std::to_string(deg);
@@ -90,13 +108,9 @@ public:
         out += "  (footprint " + KiCadPcbWriter::quote(id) + " (layer \"F.Cu\") (at " + abs_xy(c.origin) + rot + ")\n";
         const bool smd_part = std::ranges::any_of(fp.pads, [](const footprint::PadDef& p) { return p.is_smd(); });
         out += smd_part ? "    (attr smd)\n" : "    (attr through_hole)\n";
-        // Labels above / below the body (local y up: +body.max is "above").
-        fp_text("reference", c.component.ref, -(fp.body.max.y + 1'270'000));
-        fp_text("value", c.component.value.empty() ? fp.id : c.component.value, -(fp.body.min.y - 1'270'000));
-        // Body outline on the silkscreen, in the unrotated local frame.
-        const Box& b = fp.body;
-        const Point corners[5] = {b.min, {b.max.x, b.min.y}, b.max, {b.min.x, b.max.y}, b.min};
-        for (int k = 0; k < 4; ++k) fp_line(corners[k], corners[k + 1], kSilkStrokeNm);
+        fp_text("reference", silk.reference, c.origin, c.rotation);
+        fp_text("value", silk.value, c.origin, c.rotation);
+        graphics(silk, c.origin, c.rotation);
 
         for (const footprint::PadDef& pd : fp.pads) {
             const std::string num = std::to_string(pd.pin);
@@ -132,14 +146,12 @@ public:
         out += "  )\n";
     }
 
-    void mounting_hole(std::size_t k, Point centre) {
-        out += "  (footprint \"MountingHole:MountingHole_3.2mm_M3\" (layer \"F.Cu\") (at " + abs_xy(centre) + " 0)\n";
+    void mounting_hole(Point centre, const SilkPart& silk) {
+        out += "  (footprint \"MountingHole_3.2mm_M3\" (layer \"F.Cu\") (at " + abs_xy(centre) + " 0)\n";
         out += "    (attr exclude_from_pos_files exclude_from_bom)\n";
-        const Coord r = placer::kMountingKeepoutDiameterNm / 2;
-        fp_text("reference", "H" + std::to_string(k + 1), -(r + 1'270'000));
-        fp_text("value", "MountingHole_3.2mm_M3", r + 1'270'000);
-        out += "    (fp_circle (center 0 0) (end " + mm(r) + " 0) (stroke (width " + mm(kSilkStrokeNm) +
-               ") (type solid)) (fill none) (layer \"F.SilkS\"))\n";
+        fp_text("reference", silk.reference, centre, placer::Rotation90::Deg0);
+        fp_text("value", {"MountingHole_3.2mm_M3", centre}, centre, placer::Rotation90::Deg0);
+        graphics(silk, centre, placer::Rotation90::Deg0);
         // Unplated: 3.20 mm hole, 6.00 mm mask opening, NO copper layer — the
         // M3 washer area is a mechanical keepout and must stay bare.
         out += "    (pad \"\" np_thru_hole circle (at 0 0) (size " + mm(placer::kMountingKeepoutDiameterNm) + " " +
@@ -148,22 +160,19 @@ public:
     }
 
     /// @return false if the jumper's net is unknown.
-    bool jumper(const router::WireJumper& j, std::set<Point>& holes) {
+    bool jumper(const router::WireJumper& j, const SilkPart& silk, std::set<Point>& holes) {
         const std::string net = pad_net_by_name(j.net_name);
         if (net.empty()) return false;
         const Coord land = j.pad_diameter_nm > 0 ? j.pad_diameter_nm : rules_.min_pad_diameter;
         const Point rel = j.pad2 - j.pad1;  // footprint origin = pad1
-        out += "  (footprint \"junior_circuits:WireJumper\" (layer \"F.Cu\") (at " + abs_xy(j.pad1) + " 0)\n";
+        out += "  (footprint \"WireJumper\" (layer \"F.Cu\") (at " + abs_xy(j.pad1) + " 0)\n";
         out += "    (attr through_hole)\n";
-        // Reference beside the wire's midpoint: above a horizontal wire, to
-        // the right of a vertical one.
-        const Point mid{rel.x / 2, rel.y / 2};
-        const Point lbl = j.is_horizontal ? Point{mid.x, mid.y + 1'000'000} : Point{mid.x + 2'000'000, mid.y};
-        out += "    (fp_text reference " + KiCadPcbWriter::quote(j.ref) + " (at " + local_xy(lbl) +
-               ") (layer \"F.SilkS\")\n      (effects (font (size 1 1) (thickness 0.15))))\n";
-        out += "    (fp_text value \"Wire\" (at " + local_xy(lbl) +
-               ") (layer \"F.SilkS\") hide\n      (effects (font (size 1 1) (thickness 0.15))))\n";
-        fp_line({0, 0}, rel, kKiCadJumperSilkNm);  // the wire bridge, seen from the component side
+        fp_text("reference", silk.reference, j.pad1, placer::Rotation90::Deg0);
+        fp_text("value", {"Wire", silk.reference.centre}, j.pad1, placer::Rotation90::Deg0);
+        // The wire from hole to hole for the assembly drawing; on the
+        // silkscreen only the part between the pads.
+        fp_line({0, 0}, rel, kKiCadJumperFabNm, "F.Fab");
+        graphics(silk, j.pad1, placer::Rotation90::Deg0);
         // Two jumpers of one net meeting at a hole (an L-shaped link) share
         // a single drilled pad: emit it once, KiCad would flag co-located holes.
         int n = 0;
@@ -310,6 +319,7 @@ std::optional<std::string> KiCadPcbWriter::render(const placer::PlacedBoard& pla
              "    (38 \"B.Mask\" user)\n"
              "    (39 \"F.Mask\" user)\n"
              "    (44 \"Edge.Cuts\" user)\n"
+             "    (49 \"F.Fab\" user)\n"
              "  )\n";
         o += "  (setup (pad_to_mask_clearance 0))\n";
         e.nets();
@@ -318,12 +328,12 @@ std::optional<std::string> KiCadPcbWriter::render(const placer::PlacedBoard& pla
         o += "  (gr_rect (start " + e.abs_xy({0, placed.height_nm}) + ") (end " + e.abs_xy({placed.width_nm, 0}) +
              ") (stroke (width " + format_mm6(kOutlineStrokeNm) + ") (type solid)) (fill none) (layer \"Edge.Cuts\"))\n";
 
-        for (const placer::PlacedComponent& c : placed.components) e.component(c);
-        for (std::size_t k = 0; k < placed.mounting_hole_count && k < placed.keepouts.size(); ++k)
-            e.mounting_hole(k, placed.keepouts[k].center);
+        const SilkLayout silk = layout_silkscreen(placed, rules, jumpers, layers);
+        for (std::size_t i = 0; i < placed.components.size(); ++i) e.component(placed.components[i], silk.components[i]);
+        for (std::size_t k = 0; k < silk.holes.size(); ++k) e.mounting_hole(placed.keepouts[k].center, silk.holes[k]);
         std::set<Point> holes;
-        for (const router::WireJumper& j : jumpers)
-            if (!e.jumper(j, holes)) return std::nullopt;
+        for (std::size_t k = 0; k < jumpers.size(); ++k)
+            if (!e.jumper(jumpers[k], silk.jumpers[k], holes)) return std::nullopt;
         for (const router::RoutePath& p : paths)
             if (!e.route(p, layers)) return std::nullopt;
         if (pour.has_ground_net && !e.zone(pour)) return std::nullopt;

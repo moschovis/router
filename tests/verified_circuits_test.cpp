@@ -19,7 +19,9 @@
 //     2. the copper joins all pads of each net: segments, vias and wire
 //        jumpers, traced here without the project's own DRC code;
 //     3. tracks, vias and pads of different nets keep the preset's clearance;
-//     4. the project's own DRC passes and no net is unrouted.
+//     4. the project's own DRC passes and no net is unrouted;
+//     5. the silkscreen can be read: nothing on a pad, on other legend or over
+//        the board edge, references printed, ICs named by part number.
 //
 // Units: nm; .kicad_pcb numbers are mm, y down. Complexity: O(n²) per board in
 // the number of copper items (a few hundred).
@@ -213,7 +215,7 @@ BoardFile read_board(const fs::path& file) {
                                 part.ref + "." + no, true});
         }
         if (part.nets.empty()) continue;  // mounting hole
-        if (word(fp, 1) != "junior_circuits:WireJumper") {
+        if (word(fp, 1) != "WireJumper") {
             b.parts.push_back(std::move(part));
             continue;
         }
@@ -319,6 +321,115 @@ std::size_t check_copper(const BoardFile& b, double clearance) {
     return island.size();
 }
 
+/// @brief One silkscreen item of the file, as points with a radius (mm).
+struct Ink {
+    std::vector<std::pair<double, double>> dots;
+    double                                 r = 0;
+    std::size_t                            part = 0;  ///< footprint index
+    bool                                   text = false;
+    std::string                            what;
+};
+
+/// Step 5 of the file header. Every item is sampled as dots, so no formula is
+/// shared with the layout code: a line or circle every 0.05 mm, a text as the
+/// area of its capital letters (0.8 times the height wide, at least as much
+/// as KiCad's and the Gerber font take on average).
+/// @param may_miss References that may be left to the assembly layer.
+void check_silk(const fs::path& file, std::size_t may_miss) {
+    std::ifstream in(file, std::ios::binary);
+    const Node root = test_sexpr::parse(std::string{std::istreambuf_iterator<char>(in), {}});
+    const Node* edge = root.child("gr_rect");
+    CHECK(edge != nullptr);
+    if (edge == nullptr) return;
+    const auto mm = [](const Node* n, std::size_t k) { return num(n, k) / 1e6; };
+    const double w = std::max(mm(edge->child("start"), 1), mm(edge->child("end"), 1));
+    const double h = std::max(mm(edge->child("start"), 2), mm(edge->child("end"), 2));
+    struct Opening { double x, y, r; };
+    std::vector<Opening> openings;
+    std::vector<Ink> inks;
+    std::size_t part = 0, missing = 0;
+    for (const Node* fp : root.children("footprint")) {
+        ++part;
+        const Node* at = fp->child("at");
+        const double turn = at->kids.size() > 3 ? std::stod(at->kids[3].atom) * std::numbers::pi / 180 : 0;
+        const auto place = [&](double lx, double ly) {
+            return std::pair{mm(at, 1) + lx * std::cos(turn) + ly * std::sin(turn),
+                             mm(at, 2) - lx * std::sin(turn) + ly * std::cos(turn)};
+        };
+        for (const Node* pad : fp->children("pad")) {
+            if (word(pad->child("layers"), 1) == "B.Cu") continue;  // no opening on this side
+            const auto [x, y] = place(mm(pad->child("at"), 1), mm(pad->child("at"), 2));
+            openings.push_back({x, y, std::min(mm(pad->child("size"), 1), mm(pad->child("size"), 2)) / 2});
+        }
+        for (const Node* t : fp->children("fp_text")) {
+            const bool silk = word(t->child("layer"), 1) == "F.SilkS";
+            if (word(t, 1) == "reference" && !silk) {
+                std::printf("  reference '%s' is not printed\n", word(t, 2).c_str());
+                ++missing;
+            }
+            CHECK(word(t, 2) != "DIP-8" && word(t, 2) != "DIP-14" && word(t, 2) != "SOIC-8");
+            if (!silk) continue;
+            Ink ink{{}, 0, part, true, word(t, 2)};
+            const double size = mm(t->child("effects")->child("font")->child("size"), 1);
+            CHECK(size >= 0.8);
+            const auto chars = std::ranges::count_if(ink.what, [](char ch) { return (ch & 0xC0) != 0x80; });
+            const auto [x, y] = place(mm(t->child("at"), 1), mm(t->child("at"), 2));
+            const double half = 0.8 * size * static_cast<double>(chars) / 2;
+            const bool up = std::stod(t->child("at")->kids[3].atom) == 90;
+            for (double u = -half; u <= half; u += 0.1)
+                for (double v = -size / 2; v <= size / 2; v += 0.1)
+                    ink.dots.emplace_back(x + (up ? v : u), y + (up ? u : v));
+            inks.push_back(std::move(ink));
+        }
+        for (const Node* l : fp->children("fp_line")) {
+            if (word(l->child("layer"), 1) != "F.SilkS") continue;
+            Ink ink{{}, mm(l->child("stroke")->child("width"), 1) / 2, part, false, "line"};
+            const auto [x1, y1] = place(mm(l->child("start"), 1), mm(l->child("start"), 2));
+            const auto [x2, y2] = place(mm(l->child("end"), 1), mm(l->child("end"), 2));
+            const int n = 1 + static_cast<int>(std::hypot(x2 - x1, y2 - y1) / 0.05);
+            for (int k = 0; k <= n; ++k) ink.dots.emplace_back(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n);
+            inks.push_back(std::move(ink));
+        }
+        for (const Node* o : fp->children("fp_circle")) {
+            Ink ink{{}, mm(o->child("stroke")->child("width"), 1) / 2, part, false, "circle"};
+            const auto [x, y] = place(mm(o->child("center"), 1), mm(o->child("center"), 2));
+            const double r = std::hypot(mm(o->child("end"), 1) - mm(o->child("center"), 1),
+                                        mm(o->child("end"), 2) - mm(o->child("center"), 2));
+            for (double a = 0; a < 2 * std::numbers::pi; a += 0.05 / r)
+                ink.dots.emplace_back(x + r * std::cos(a), y + r * std::sin(a));
+            inks.push_back(std::move(ink));
+        }
+    }
+    std::size_t on_pad = 0, off_board = 0, overlaps = 0;
+    for (const Ink& i : inks) {
+        bool pad = false, off = false;
+        for (const auto& [x, y] : i.dots) {
+            off |= x - i.r < 0 || y - i.r < 0 || x + i.r > w || y + i.r > h;
+            for (const Opening& o : openings) pad |= std::hypot(x - o.x, y - o.y) < o.r + i.r;
+        }
+        if (pad) std::printf("  '%s' lies on a pad\n", i.what.c_str());
+        on_pad += pad ? 1 : 0;
+        off_board += off ? 1 : 0;
+    }
+    for (std::size_t a = 0; a < inks.size(); ++a)
+        for (std::size_t b = a + 1; b < inks.size(); ++b) {
+            const Ink &p = inks[a], &q = inks[b];
+            if (p.part == q.part && !p.text && !q.text) continue;  // corners of one outline
+            const bool hit = std::ranges::any_of(p.dots, [&](const auto& d) {
+                return std::ranges::any_of(q.dots, [&](const auto& e) {
+                    return std::hypot(d.first - e.first, d.second - e.second) < p.r + q.r + 0.02;
+                });
+            });
+            if (hit) std::printf("  '%s' and '%s' overlap\n", p.what.c_str(), q.what.c_str());
+            overlaps += hit ? 1 : 0;
+        }
+    CHECK(!inks.empty());
+    CHECK(missing <= may_miss);
+    CHECK(on_pad == 0);
+    CHECK(off_board == 0);
+    CHECK(overlaps == 0);
+}
+
 void run(const Circuit& c) {
     const fs::path file = workdir() / (c.name + ".asc");
     std::ofstream(file, std::ios::binary) << c.asc.str();
@@ -339,6 +450,9 @@ void run(const Circuit& c) {
         const int before = failures;
         const BoardFile b = read_board(s.outputs.kicad_pcb);
         check_pads(c, b);
+        // A crowded 1-layer board has wires where a reference should go (and
+        // is etched at home, without a silkscreen).
+        check_silk(s.outputs.kicad_pcb, layers == 1 ? 3 : 0);
         const auto rules = pcb::footprint::DesignRules::for_preset(preset);
         const std::size_t nets = check_copper(b, static_cast<double>(rules.clearance));
         std::size_t pads = 0;

@@ -20,12 +20,12 @@
 //     (general (thickness 1.600000)) (paper "A4")
 //     (layers (0 "F.Cu" signal) (31 "B.Cu" signal)
 //             (36 "B.SilkS" user "B.Silkscreen") (37 "F.SilkS" user "F.Silkscreen")
-//             (38 "B.Mask" user) (39 "F.Mask" user) (44 "Edge.Cuts" user))
+//             (38 "B.Mask" user) (39 "F.Mask" user) (44 "Edge.Cuts" user) (49 "F.Fab" user))
 //     (setup (pad_to_mask_clearance 0))
 //     (net 0 "") (net 1 "<name>") ...
 //     (gr_rect (start ..) (end ..) (stroke (width 0.150000) (type solid)) (fill none) (layer "Edge.Cuts"))
 //     (footprint "<id>" (layer "F.Cu") (at x y rot)
-//       (fp_text reference "R1" (at 0 -2.54) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+//       (fp_text reference "R1" (at 0 -2.54 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
 //       (fp_text value "10k" ...)
 //       (fp_line (start ..) (end ..) (stroke (width ..) (type solid)) (layer "F.SilkS"))
 //       (pad "1" thru_hole rect|circle (at lx ly rot) (size d d) (drill d)
@@ -78,12 +78,19 @@
 //   * Copper layers of `paths`: on a 1-layer board LayerId 0 is "B.Cu"
 //     (single-sided, BoardBridge convention); on a 2-layer board 0 is "F.Cu"
 //     and 1 is "B.Cu". More than 2 copper layers is not supported.
+//   * Legend: positions come from layout_silkscreen() (export/silkscreen.hpp).
+//     A label for which the board has no room is written on F.Fab, the
+//     assembly drawing layer. The angle of fp_text is absolute, like that of
+//     pads, while its position is in the footprint's unrotated frame.
 //   * M3 holes: footprints H1..H4 with one unplated 3.20 mm hole, a 6.00 mm
-//     mask opening (no copper: a washer must not touch copper) and the
-//     washer circle on F.SilkS.
+//     mask opening (no copper: a washer must not touch copper) and a circle
+//     just outside it on F.SilkS. Their id has no "MountingHole:" library
+//     prefix: the hole differs from KiCad's own (bigger mask opening), and
+//     KiCad reports a footprint that names a library it cannot find there.
 //   * Wire jumpers: one footprint "JMP<n>" per jumper, two plated 0.80 mm
 //     holes (a hole shared by two jumpers is emitted once), the wire drawn
-//     on F.SilkS (0.20 mm) from pad1 to pad2 and the ref as its reference.
+//     on F.Fab from pad1 to pad2 and between the pads on F.SilkS, and the ref
+//     as its reference.
 //   * Ground zone: the outline is the pour boundary (board inset by
 //     edge_clearance); the fill is the pour raster decomposed exactly into
 //     rectangles (FabricationExporter::pour_rectangles) plus one rectangle
@@ -98,7 +105,8 @@
 //   Tests (tests/kicad_export_test); later the CLI and the GUI. Depends on
 //   placer/placer_types, router/board_bridge (RoutePath), router/wire_jumper,
 //   plane/ground_pour, footprint/{design_rules,footprint_db},
-//   export/gerber_writer (format_mm6) and export/fabrication_exporter.
+//   export/gerber_writer (format_mm6), export/silkscreen and
+//   export/fabrication_exporter.
 #pragma once
 
 #include "footprint/design_rules.hpp"
@@ -115,7 +123,7 @@
 namespace pcb::exporter {
 
 inline constexpr Coord kKiCadBoardThicknessNm = 1'600'000;  ///< 1.6 mm FR-4
-inline constexpr Coord kKiCadJumperSilkNm     = 200'000;    ///< jumper wire graphic width
+inline constexpr Coord kKiCadJumperFabNm      = 200'000;    ///< jumper wire on the assembly layer
 inline constexpr Coord kKiCadZoneMinThickNm   = 200'000;    ///< zone min_thickness
 
 /// @brief Writes a placed (and optionally routed / poured) board as a KiCad

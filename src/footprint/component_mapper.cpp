@@ -40,6 +40,22 @@ using PinMap = std::map<std::string, std::uint32_t>;
     return lower(slash == std::string_view::npos ? symbol : symbol.substr(slash + 1));
 }
 
+/// @brief What to print on the board for a part: its value or, for an IC drawn
+///        without one, the part number its LTspice symbol is named after
+///        ("OpAmps\\OP177A" -> "OP177A"). O(length).
+/// @return "OPAMP" for LTspice's generic op-amps, which are not real parts.
+[[nodiscard]] std::string printed_value(const SpiceComponent& c) {
+    if (c.category != ComponentCategory::IC) return c.value;
+    const auto generic = [](std::string_view name) {
+        const std::string n = symbol_base(name);
+        return n.starts_with("universalopamp") || n.starts_with("opamp");
+    };
+    if (!c.value.empty()) return generic(c.value) ? "OPAMP" : c.value;
+    if (generic(c.symbol)) return "OPAMP";
+    const std::size_t slash = c.symbol.find_last_of("\\/");
+    return slash == std::string::npos ? c.symbol : c.symbol.substr(slash + 1);
+}
+
 /// @brief nm -> "0.80" (two decimals, exact for whole 10 µm values).
 [[nodiscard]] std::string format_mm2(Coord nm) {
     const Coord hundredths = (nm + 5'000) / 10'000;
@@ -907,14 +923,17 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
     for (const SpiceComponent& c : graph.components) {
         MappedComponent m;
         m.ref = c.ref;
-        m.value = c.value;
-        m.silkscreen_label = make_silkscreen_label(c.ref, c.value);
+        m.value = printed_value(c);
+        m.silkscreen_label = make_silkscreen_label(c.ref, m.value);
         m.symbol = c.symbol;
         m.category = c.category;
         m.confidence = c.confidence;
 
         Suggestion s = suggest(c);
         for (std::string& note : s.notes) warn(c.ref, std::move(note));
+        if (m.value == "OPAMP")
+            warn(c.ref, "generic op-amp " + c.ref + ": not a real part; choose one that works at this supply voltage "
+                        "and has the pinout of the assigned footprint");
 
         const ComponentOverride* ov = find_override(overrides, c.ref, used_overrides);
         bool ok = true;

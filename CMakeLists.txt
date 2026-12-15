@@ -109,6 +109,7 @@ add_library(router_core
   # Fabrication export: RS-274X Gerber + Excellon drill (Phase 4C.2).
   src/export/gerber_writer.cpp
   src/export/drill_writer.cpp
+  src/export/silkscreen.cpp
   src/export/fabrication_exporter.cpp
   # Native KiCad .kicad_pcb writer (Phase 5A).
   src/export/kicad_pcb_writer.cpp
