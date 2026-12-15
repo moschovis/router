@@ -34,7 +34,15 @@
 //     quad  14-pin : A 1/2/3, B 7/6/5, C 8 OUT / 9 In- / 10 In+,
 //                    D 14 OUT / 13 In- / 12 In+, 4 V+, 11 V-
 //   A footprint override that moves an op-amp to another of these packages
-//   re-derives the map for it.
+//   re-derives the map for it. For other TLC / TLV parts the last digit of the
+//   type number gives the capacity (TLC2254, TLC27L4 -> 4); if it cannot be
+//   derived ("TLC"), a warning asks for a datasheet check.
+//
+// Instrumentation amps (AD620/623/627, INA118/126/128/129/333)
+//   Recognised by part number before the op-amps, on DIP-8 or SOIC-8:
+//     1 RG, 2 -IN, 3 +IN, 4 -Vs, 5 REF, 6 OUT, 7 +Vs, 8 RG
+//   Drawn with an op-amp symbol they have no RG and REF pins; the mapper then
+//   warns that the gain is fixed at its minimum and that REF floats.
 //
 // Zero-pin IC guard (Phase 6B)
 //   An IC ("U"/"X" designator or IC category) whose symbol geometry is

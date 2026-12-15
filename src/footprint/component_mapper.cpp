@@ -129,6 +129,29 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
     return std::ranges::any_of(prefixes, [&](std::string_view p) { return l.starts_with(p); });
 }
 
+/// @brief Op-amps per package from a TI "TLC"/"TLV" part number: the LAST
+///        digit of the type number counts them (TLC2254 -> 4, TLC27L2 -> 2,
+///        TLC081 -> 1). An L or M between digits is the bias grade and is part
+///        of the number ("27L4"); letters after it are suffixes ("2274ACN").
+/// @return 4, 2 or 1; 0 if `base` (lower case) is another family or its number
+///         does not tell ("tlc", "tlc2460").
+[[nodiscard]] std::size_t ti_package_units(std::string_view base) {
+    if (!base.starts_with("tlc") && !base.starts_with("tlv")) return 0;
+    // Chopper-stabilized SINGLE op-amps: the one family that breaks the rule.
+    if (base.starts_with("tlc2652") || base.starts_with("tlc2654")) return 1;
+    const auto digit = [&](std::size_t i) { return i < base.size() && base[i] >= '0' && base[i] <= '9'; };
+    std::size_t end = 3;
+    while (digit(end) || (end < base.size() && (base[end] == 'l' || base[end] == 'm') && digit(end - 1) && digit(end + 1)))
+        ++end;
+    if (end < 6) return 0;  // shorter than "084": not a complete op-amp number
+    switch (base[end - 1]) {
+        case '4': return 4;
+        case '2': return 2;
+        case '1': return 1;
+        default: return 0;
+    }
+}
+
 /// @brief Op-amps per package, read from the part number in the Value or the
 ///        symbol name ("TLC2274", "LM324N", "Opamps\\TL072"). 0 = unknown.
 ///        Matched by PREFIX, so suffixes (A, CN, IDR, ...) do not matter and
@@ -145,6 +168,7 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
         if (starts_with_any(base, {"tlc2272", "tlc272", "tlc2262", "lm358", "lm2904", "lmv358", "tl072", "tl082",
                                    "tl062", "ne5532", "mcp6002", "mcp6022", "lm4558", "rc4558"}))
             return 2;
+        if (const std::size_t units = ti_package_units(lower(base)); units != 0) return units;
     }
     return 0;
 }
@@ -266,9 +290,109 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
             s.notes.push_back("op-amp symbol '" + c.symbol + "' has no supply pins: the " + s.footprint_id +
                               " supply pads stay unconnected");
     }
+    // An open-loop unit with floating inputs can oscillate and couple noise
+    // into its neighbours through the shared supply, so say how to park it.
     if (hint > 1 && units.size() < hint)
         s.notes.push_back(std::to_string(hint) + "-op-amp package '" + c.value + "': " + std::to_string(units.size()) +
-                          " unit(s) drawn, the unused op-amp pads stay unconnected");
+                          " unit(s) drawn, the unused op-amp pads stay unconnected; draw each unused unit as a "
+                          "follower (OUT to In-, In+ to GND or mid-supply) to avoid oscillation and noise");
+    // "TLC" alone names a family with single, dual and quad parts whose supply
+    // pads differ: a wrong guess puts the supply on a signal pin.
+    if (hint == 0) {
+        for (const std::string& name : {symbol_base(c.value), symbol_base(c.symbol)}) {
+            if (!starts_with_any(name, {"tlc", "tlv"})) continue;
+            s.notes.push_back("op-amp " + c.ref + ": the package (single/dual/quad) could not be determined from '" +
+                              name + "', " + s.footprint_id + " is a guess; enter the full part number and check the "
+                              "pinout against the datasheet (quad TLC: V+ is pad 4, V- is pad 11)");
+            break;
+        }
+    }
+    return s;
+}
+
+/// @brief An instrumentation amp family and how its gain resistor is chosen.
+struct InstrumentationAmp {
+    std::string_view prefix;      ///< lower-case part number prefix
+    std::string_view open_gain;   ///< gain with the RG pads left open
+    std::string_view rg_formula;  ///< gain resistor for a gain of G (datasheet)
+};
+
+/// @return The instrumentation amp named by the Value or the symbol, matched
+///         by prefix (suffixes such as ANZ, PA do not matter), or nullptr.
+[[nodiscard]] const InstrumentationAmp* find_instrumentation_amp(const SpiceComponent& c) {
+    static constexpr InstrumentationAmp kParts[] = {
+        {"ad620", "1", "49.4k/(G-1)"},  {"ad623", "1", "100k/(G-1)"}, {"ad627", "5", "200k/(G-5)"},
+        {"ina118", "1", "50k/(G-1)"},   {"ina126", "5", "80k/(G-5)"}, {"ina128", "1", "50k/(G-1)"},
+        {"ina129", "1", "49.4k/(G-1)"}, {"ina333", "1", "100k/(G-1)"},
+    };
+    for (const std::string& name : {symbol_base(c.value), symbol_base(c.symbol)})
+        for (const InstrumentationAmp& part : kParts)
+            if (name.starts_with(part.prefix)) return &part;
+    return nullptr;
+}
+
+/// @return Pad of an instrumentation amp pin name, 0 if unknown. The op-amp
+///         names (In+, In-, V+, V-, OUT) are a subset, so one table serves
+///         both real INA symbols and a renamed universal op-amp.
+[[nodiscard]] std::uint32_t instrumentation_amp_pad(std::string_view pin_name) {
+    std::string n = lower(pin_name);
+    // Datasheet text pasted into a symbol may carry U+2212 instead of '-'.
+    constexpr std::string_view kMinusSign = "\xE2\x88\x92";
+    for (std::size_t at = n.find(kMinusSign); at != std::string::npos; at = n.find(kMinusSign))
+        n.replace(at, kMinusSign.size(), "-");
+    static const std::map<std::string_view, std::uint32_t> kPads = {
+        {"rg", 1},  {"rg1", 1}, {"-rg", 1},  {"rg-", 1},               // gain resistor, first end
+        {"-in", 2}, {"in-", 2}, {"vin-", 2},                           // inverting input
+        {"+in", 3}, {"in+", 3}, {"vin+", 3},                           // non-inverting input
+        {"-vs", 4}, {"vs-", 4}, {"v-", 4},   {"-v", 4},                // negative supply
+        {"ref", 5},                                                    // output reference
+        {"out", 6}, {"vout", 6}, {"vo", 6},                            // output
+        {"+vs", 7}, {"vs+", 7}, {"v+", 7},   {"+v", 7},                // positive supply
+        {"rg2", 8}, {"+rg", 8}, {"rg+", 8},                            // gain resistor, second end
+    };
+    const auto it = kPads.find(n);
+    return it == kPads.end() ? 0 : it->second;
+}
+
+/// @brief Instrumentation amps (AD620/623/627, INA118/126/128/129/333), which
+///        all share one 8-pin pinout: 1 RG, 2 -IN, 3 +IN, 4 -Vs, 5 REF, 6 OUT,
+///        7 +Vs, 8 RG. Pads 2/3/4/6/7 coincide with a single op-amp, which is
+///        why a universal op-amp renamed "AD623" looks right while its gain
+///        and reference pads silently float: those must be reported.
+[[nodiscard]] Suggestion instrumentation_amp(const SpiceComponent& c, const InstrumentationAmp& part) {
+    Suggestion s;
+    s.footprint_id = "DIP-8";
+    std::set<std::uint32_t> pads;
+    for (const SpicePin& p : c.pins) {
+        const std::uint32_t pad = instrumentation_amp_pad(p.name);
+        if (pad == 0) {
+            Suggestion g = generic_ic(c);
+            g.notes.insert(g.notes.begin(), "instrumentation amp " + c.ref + " (" + c.value + "): unknown pin name '" +
+                                                p.name + "', so the standard 8-pin pinout was not applied");
+            return g;
+        }
+        s.pin_map.emplace(pin_key(p), pad);
+        pads.insert(pad);
+    }
+
+    const std::string who = "instrumentation amp " + c.ref + " (" + c.value + ")";
+    const std::string fix_rg = "add the gain resistor RG = " + std::string{part.rg_formula} + " between pads 1 and 8";
+    const std::string fix_ref = "tie REF to GND or mid-supply";
+    const std::string open_gain = "gain = " + std::string{part.open_gain};
+    const bool has_rg = pads.contains(1) && pads.contains(8);
+    const bool has_ref = pads.contains(5);
+    if (!has_ref && !pads.contains(1) && !pads.contains(8)) {
+        s.notes.push_back(who + " drawn with an op-amp symbol: RG (pads 1, 8) and REF (pad 5) are not in the schematic "
+                          "and stay unconnected, so " + open_gain + " and REF floats; " + fix_rg + " and " + fix_ref +
+                          "; check that no op-amp-style feedback network is wired between OUT and -IN");
+    } else {
+        if (!has_rg)
+            s.notes.push_back(who + ": the symbol does not have both RG pins (pads 1, 8), so " + open_gain + "; " +
+                              fix_rg);
+        if (!has_ref) s.notes.push_back(who + ": the symbol has no REF pin (pad 5), so REF floats; " + fix_ref);
+    }
+    if (!pads.contains(4) || !pads.contains(7))
+        s.notes.push_back(who + ": the symbol lacks a supply pin; pads 4 (-Vs) and 7 (+Vs) must both be connected");
     return s;
 }
 
@@ -335,6 +459,9 @@ enum class OpampRole : std::uint8_t { None, InPlus, InMinus, VPlus, VMinus, Out 
         return set("PinHeader_1x02_P2.54mm", by_name({{"+", 1}, {"-", 2}}));
     if (base == "npn" || base == "pnp") return set("TO-92_Inline_P2.54mm", by_name({{"E", 1}, {"B", 2}, {"C", 3}}));
     if (base == "nmos" || base == "pmos") return set("TO-92_Inline_P2.54mm", by_name({{"S", 1}, {"G", 2}, {"D", 3}}));
+    // Before the op-amps: an INA drawn with an op-amp symbol has op-amp pin
+    // names, and would otherwise lose its RG and REF pads without a word.
+    if (const InstrumentationAmp* part = find_instrumentation_amp(c)) return instrumentation_amp(c, *part);
     // Stock op-amp symbols, consolidated multi-unit op-amps, and named op-amp
     // symbols (Opamps\LT1001, a vendor .asy, ...) whose pins are exactly the
     // op-amp roles. Before Phase 6A the named ones fell through to
@@ -456,7 +583,16 @@ MappedDesign ComponentMapper::map(const CircuitGraph& graph, const OverrideMap& 
             if (ov->footprint_id) {
                 if (const FootprintDef* f = find_footprint(*ov->footprint_id)) {
                     fp_id = f->id;
-                    if (const std::size_t pins = opamp_package_pins(f->id); pins != 0 && is_opamp_component(c)) {
+                    const std::size_t pins = opamp_package_pins(f->id);
+                    if (!c.pins.empty() && find_instrumentation_amp(c) != nullptr) {
+                        // Instrumentation amps: DIP-8 and SOIC-8 share the
+                        // suggested map. A longer package also has pads 1..8,
+                        // so it would pass unnoticed with a wrong pinout.
+                        if (pins != 8) {
+                            warn(c.ref, "override " + f->id + ": instrumentation amps need an 8-pin package");
+                            ok = false;
+                        }
+                    } else if (pins != 0 && is_opamp_component(c)) {
                         // Op-amp moved to another package (DIP-8 <-> SOIC-8,
                         // DIP-14 <-> SOIC-14, or 8 <-> 14 pins): rebind by role
                         // for THAT package, since a dual's pads 4/8 are V-/V+

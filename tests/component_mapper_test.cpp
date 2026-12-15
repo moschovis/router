@@ -376,6 +376,109 @@ void test_io_header_split() {
     }
 }
 
+/// One universal op-amp U1 with the given Value, all five pins on named nets.
+std::string one_opamp(std::string_view value) {
+    return "Version 4\nFLAG -32 80 P\nFLAG -32 48 N\nFLAG 0 32 VCC\nFLAG 0 96 VEE\nFLAG 32 64 O\n"
+           "SYMBOL Opamps\\UniversalOpamp2 0 0 R0\nSYMATTR InstName U1\nSYMATTR Value " +
+           std::string{value} + "\n";
+}
+
+/// An IC U1 with one pin per name; pin k is on net "N_<name>".
+CircuitGraph named_ic(std::string_view symbol, std::string_view value, const std::vector<std::string>& names) {
+    CircuitGraph g;
+    pcb::spice::SpiceComponent c;
+    c.ref = "U1";
+    c.symbol = symbol;
+    c.value = value;
+    c.category = pcb::spice::ComponentCategory::IC;
+    for (std::size_t k = 0; k < names.size(); ++k) {
+        const pcb::spice::NetId net{static_cast<std::uint32_t>(k)};
+        pcb::spice::LogicalNet n;
+        n.id = net;
+        n.name = "N_" + names[k];
+        g.nets.push_back(n);
+        pcb::spice::SpicePin p;
+        p.name = names[k];
+        p.index = static_cast<std::uint32_t>(k + 1);
+        p.net = net;
+        p.net_name = n.name;
+        c.pins.push_back(p);
+    }
+    g.components.push_back(c);
+    return g;
+}
+
+// e) Instrumentation amps: AD623 pinout, RG / REF warnings, package overrides.
+void test_instrumentation_amps() {
+    // Drawn as a universal op-amp: five pads bound, RG and REF reported.
+    const CircuitGraph g = parse_asc(one_opamp("AD623"));
+    const MappedDesign d = ComponentMapper{}.map(g);
+    dump(d);
+    CHECK(comp(d, "U1").footprint_id == "DIP-8");
+    CHECK(pads_are(g, comp(d, "U1"), {"", "N", "P", "VEE", "", "O", "VCC", ""}));
+    CHECK(comp(d, "U1").confidence == FootprintConfidence::NeedsReview);
+    CHECK(has_warning(d, "U1", "RG (pads 1, 8)") && has_warning(d, "U1", "REF (pad 5)"));
+    CHECK(has_warning(d, "U1", "gain = 1 ") && has_warning(d, "U1", "100k/(G-1)"));
+    // The open-RG gain is 5, not 1, for the AD627 and INA126.
+    CHECK(has_warning(ComponentMapper{}.map(parse_asc(one_opamp("ad627anz"))), "U1", "gain = 5 "));
+
+    // SOIC-8 is accepted with the same pads; DIP-14 is refused.
+    OverrideMap ov;
+    ov["U1"] = ComponentOverride{"SOIC-8", {}};
+    const MappedDesign soic = ComponentMapper{}.map(g, ov);
+    CHECK(!soic.has_unconfirmed_components() && comp(soic, "U1").footprint_id == "SOIC-8");
+    CHECK(pads_are(g, comp(soic, "U1"), {"", "N", "P", "VEE", "", "O", "VCC", ""}));
+    ov["U1"] = ComponentOverride{"DIP-14", {}};
+    const MappedDesign dip14 = ComponentMapper{}.map(g, ov);
+    CHECK(dip14.has_unconfirmed_components() && has_warning(dip14, "U1", "need an 8-pin package"));
+
+    // Real INA symbols: bound by name, in any pin order and spelling.
+    const CircuitGraph a = named_ic("AD623", "AD623ANZ", {"+IN", "-IN", "REF", "OUT", "+RG", "-RG", "+VS", "-VS"});
+    const MappedDesign da = ComponentMapper{}.map(a);
+    CHECK(pads_are(a, comp(da, "U1"), {"N_-RG", "N_-IN", "N_+IN", "N_-VS", "N_REF", "N_OUT", "N_+VS", "N_+RG"}));
+    CHECK(da.warnings.empty());
+    const CircuitGraph b = named_ic("ti\\INA128", "", {"Vo", "V+", "V-", "Vin+", "Vin-", "Ref", "RG2", "RG1"});
+    const MappedDesign db = ComponentMapper{}.map(b);
+    CHECK(pads_are(b, comp(db, "U1"), {"N_RG1", "N_Vin-", "N_Vin+", "N_V-", "N_Ref", "N_Vo", "N_V+", "N_RG2"}));
+    CHECK(db.warnings.empty());
+
+    // An unknown pin name falls back to the generic IC, with a note.
+    const MappedDesign du = ComponentMapper{}.map(named_ic("INA333", "INA333", {"IN+", "IN-", "FOO"}));
+    CHECK(has_warning(du, "U1", "unknown pin name 'FOO'") && has_warning(du, "U1", "unrecognized IC pinout"));
+}
+
+// e) TLC / TLV part numbers select the single, dual or quad pinout.
+void test_tlc_packages() {
+    const std::vector<std::string> single{"", "N", "P", "VEE", "", "O", "VCC", ""};
+    const std::vector<std::string> dual{"O", "N", "P", "VEE", "", "", "", "VCC"};
+    const std::vector<std::string> quad{"O", "N", "P", "VCC", "", "", "", "", "", "", "VEE", "", "", ""};
+    const struct {
+        const char* value;
+        const char* footprint;
+        const std::vector<std::string>& pads;
+    } kCases[] = {
+        {"OP177", "DIP-8", single},    {"TLC081", "DIP-8", single},     {"TLC2652", "DIP-8", single},
+        {"TLC272", "DIP-8", dual},     {"TLC27L2CP", "DIP-8", dual},    {"TLV2372", "DIP-8", dual},
+        {"TLC2274", "DIP-14", quad},   {"TLC2274ACN", "DIP-14", quad},  {"TLC27L4", "DIP-14", quad},
+        {"TLC27L4CN", "DIP-14", quad}, {"TLC2254", "DIP-14", quad},     {"tlc084", "DIP-14", quad},
+    };
+    for (const auto& k : kCases) {
+        const CircuitGraph g = parse_asc(one_opamp(k.value));
+        const MappedDesign d = ComponentMapper{}.map(g);
+        const bool ok = comp(d, "U1").footprint_id == k.footprint && pads_are(g, comp(d, "U1"), k.pads);
+        if (!ok) std::printf("  wrong package or pinout for %s\n", k.value);
+        CHECK(ok);
+        CHECK(!has_warning(d, "U1", "could not be determined"));
+        // Unused units: the note says how to terminate them.
+        CHECK(has_warning(d, "U1", "follower (OUT to In-") == (&k.pads != &single));
+    }
+
+    // The number does not tell the package: say so instead of guessing silently.
+    for (const char* value : {"TLC", "TLV2460"})
+        CHECK(has_warning(ComponentMapper{}.map(parse_asc(one_opamp(value))), "U1",
+                          "package (single/dual/quad) could not be determined"));
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +486,8 @@ int main() {
     test_confirmed_mapping();
     test_single_opamp_overrides_unknown();
     test_io_header_split();
+    test_instrumentation_amps();
+    test_tlc_packages();
 
     if (failures == 0) std::printf("component_mapper_test: all checks passed\n");
     else std::printf("component_mapper_test: %d check(s) FAILED\n", failures);
