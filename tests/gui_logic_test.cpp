@@ -6,11 +6,14 @@
 //        and the full pipeline run from a raw GuiState on the benchmark
 //        amplifier, checking the files it writes; Phase 5C: 2-layer Gerber
 //        packages, the 1-layer deadlock and its three resolutions, the
-//        canvas projection (pan / zoom / fit) and the ratsnest airwires.
+//        canvas projection (pan / zoom / fit) and the ratsnest airwires;
+//        Phase 6C: confirming and resetting parts in every order, parts
+//        without a suggestion, "Confirm All Suggested", and unloadable paths.
 //
 // Links gui_core only (no ImGui / OpenGL), so it runs on headless CI. The
 // schematic is written to a temporary directory; outputs land in its
 // "output/" subfolder, exactly as in the GUI. Units: mm in settings, nm in results.
+#include "asc_builder.hpp"
 #include "gui/canvas_view.hpp"
 #include "gui/gui_state.hpp"
 #include "placer/auto_placer.hpp"
@@ -203,6 +206,98 @@ void test_overrides(const fs::path& dir) {
     CHECK(!s.load_schematic((dir / "missing.asc").string()));
     CHECK(!s.schematic_loaded && !s.last_error_message.empty() && s.mapped_design.components.empty());
     std::printf("  overrides: %zu parts needed review, Q1 -> %s recorded and confirmed\n", before.size(), q_fp.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Review actions in every order (Phase 6C). Until then confirm_component()
+//     read the footprint id through a pointer into the mapped design it had
+//     just rebuilt: a use-after-free that crashed the GUI on "Confirm".
+// ---------------------------------------------------------------------------
+void test_review_actions(const fs::path& dir) {
+    GuiState s;
+    CHECK(!s.confirm_component("U1") && s.confirm_all_suggested() == 0 && !s.clear_override("U1"));  // nothing loaded
+
+    // Three suggested parts and one unknown symbol without any suggestion.
+    const fs::path file = dir / "review.asc";
+    std::ofstream(file, std::ios::binary) << test_asc::AscBuilder{}
+                                                 .part("npn", "Q1", "2N3904", {"A", "B", "0"})
+                                                 .part("pnp", "Q2", "2N3906", {"A", "B", "0"})
+                                                 .part("Opamps\\opamp2", "U1", "TL072", {"A", "B", "VCC", "0", "B"})
+                                                 .line("SYMBOL MyMysteryPart 4000 2000 R0")
+                                                 .line("SYMATTR InstName Y9")
+                                                 .str();
+    CHECK(s.load_schematic(file.string()));
+    CHECK(s.unconfirmed_count() == 4 && s.confirmable_count() == 3);
+    const auto* y9 = s.mapped_design.find("Y9");
+    CHECK(y9 != nullptr && !GuiState::has_valid_suggestion(*y9) && !s.can_confirm(*y9));
+
+    // Confirm and reset each part repeatedly, as fast clicking would: the
+    // heap is reused between the calls, so stale references surface here.
+    for (int round = 0; round < 20; ++round)
+        for (const char* ref : {"Q1", "U1", "Q2"}) {
+            const std::string suggested = s.mapped_design.find(ref)->footprint_id;
+            CHECK(s.confirm_component(ref));
+            CHECK(s.overrides.contains(ref));
+            CHECK(s.mapped_design.find(ref)->footprint_id == suggested && s.confirmable_count() == 2);
+            CHECK(s.clear_override(ref) && s.confirmable_count() == 3);
+        }
+    // The table passes a reference into the design it is showing.
+    CHECK(s.confirm_component(s.mapped_design.components.front().ref));
+    CHECK(s.confirm_component(std::string_view{s.mapped_design.find("U1")->ref}));
+    CHECK(s.clear_override(std::string_view{s.mapped_design.find("U1")->ref}));
+
+    // A part without a suggestion cannot be confirmed, only assigned.
+    CHECK(!s.confirm_component("Y9") && !s.overrides.contains("Y9"));
+    CHECK(log_contains(s, "Cannot confirm Y9"));
+    CHECK(!s.confirm_component("NoSuchPart") && !s.assign_footprint("Y9", ""));
+
+    // All remaining suggestions in one pass; Y9 stays, and locks the run.
+    const std::size_t open = s.confirmable_count();
+    CHECK(open >= 1 && s.confirm_all_suggested() == open);
+    CHECK(s.confirmable_count() == 0 && s.confirm_all_suggested() == 0);
+    CHECK(s.mapped_design.unconfirmed_refs() == std::vector<std::string>{"Y9"} && !s.pipeline_gate().allowed);
+    CHECK(s.clear_override("Q1") && s.confirm_all_suggested() == 1);
+    std::printf("  review: 60 confirm/reset pairs, confirm-all, Y9 kept locked\n");
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Paths that cannot be loaded, and switching files mid-session
+// ---------------------------------------------------------------------------
+void test_load_errors(const fs::path& dir) {
+    const std::string asc = (dir / "amp.asc").string();
+    std::ofstream(dir / "empty.asc", std::ios::binary) << "";
+    std::ofstream(dir / "no_parts.asc", std::ios::binary) << "Version 4\nSHEET 1 880 680\n";
+    std::ofstream(dir / "garbage.asc", std::ios::binary) << std::string("\x00\xFF\x13SYMBOL\nWIRE a b\nFLAG\n", 25);
+
+    GuiState s;
+    for (const std::string& bad :
+         {dir.string(), dir.string() + "/", std::string{}, std::string{"   "}, (dir / "missing.asc").string(),
+          (dir / "empty.asc").string(), (dir / "no_parts.asc").string(), (dir / "garbage.asc").string()}) {
+        // Each failure comes after a successful load and must clear it.
+        // (The review of amp.asc survives, as it does for "Reload".)
+        CHECK(s.load_schematic(asc));
+        (void)s.confirm_all_suggested();
+        CHECK(s.pipeline_gate().allowed);
+        const bool loaded = s.load_schematic(bad);
+        if (loaded) std::printf("  unexpectedly loaded '%s'\n", bad.c_str());
+        CHECK(!loaded && !s.schematic_loaded && !s.last_error_message.empty());
+        CHECK(s.mapped_design.components.empty() && s.placed_board.components.empty());
+        CHECK(!s.run_pipeline() && s.confirm_all_suggested() == 0 && !s.confirm_component("Q1"));
+    }
+    CHECK(s.load_schematic(dir.string()) == false && s.last_error_message.find("folder") != std::string::npos);
+
+    // Explorer's "Copy as path" adds quotes.
+    CHECK(s.load_schematic(" \"" + asc + "\" ") && s.schematic_loaded);
+
+    // A different file drops the results of the previous board.
+    (void)s.confirm_all_suggested();
+    CHECK(s.run_pipeline() && !s.board_paths.empty());
+    const std::uint64_t gen = s.result_generation;
+    CHECK(s.load_schematic((dir / "review.asc").string()));
+    CHECK(s.board_paths.empty() && s.placed_board.components.empty() && !s.pipeline_executed && !s.drc_ran);
+    CHECK(s.result_generation > gen);  // the canvas redraws
+    fs::remove_all(dir / "output");    // the gate test checks that nothing is written
+    std::printf("  load errors: folder, missing, blank, empty and garbage files are reported\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +614,8 @@ int main() {
     const fs::path dir = make_workdir();
     test_drop_paths();
     test_overrides(dir);
+    test_review_actions(dir);
+    test_load_errors(dir);
     test_gate(dir);
     test_end_to_end(dir);
     test_deadlock(dir);

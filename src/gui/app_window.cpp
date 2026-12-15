@@ -56,7 +56,7 @@ void heading(const char* text) {
 
 /// One deferred review-table action (applied after EndTable, see header).
 struct TableAction {
-    enum class Kind { Assign, Confirm, Clear } kind = Kind::Assign;
+    enum class Kind { Assign, Confirm, ConfirmAll, Clear } kind = Kind::Assign;
     std::string ref;
     std::string footprint_id;
 };
@@ -419,6 +419,14 @@ void AppWindow::draw_review_table() {
     }
 
     std::optional<TableAction> action;
+    const std::size_t confirmable = s.confirmable_count();
+    ImGui::BeginDisabled(confirmable == 0);
+    if (ImGui::Button("Confirm All Suggested")) action = TableAction{TableAction::Kind::ConfirmAll, {}, {}};
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Accept the suggested footprint of %zu component(s). Parts without a suggestion "
+                          "stay in review.", confirmable);
+
     const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
                                   ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
     if (ImGui::BeginTable("ComponentReview", 5, flags)) {
@@ -430,10 +438,12 @@ void AppWindow::draw_review_table() {
         ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableHeadersRow();
 
-        const auto& comps = s.mapped_design.components;
-        for (std::size_t i = 0; i < comps.size(); ++i) {
-            const footprint::MappedComponent& c = comps[i];
-            ImGui::PushID(static_cast<int>(i));
+        // Read-only while the table is open: nothing in this loop may call a
+        // GuiState action, because each one replaces mapped_design.
+        for (const footprint::MappedComponent& c : s.mapped_design.components) {
+            // Designators are unique (the parser renames duplicates), so a row
+            // keeps its identity, and an open combo box, when rows move.
+            ImGui::PushID(c.ref.c_str());
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(c.ref.c_str());
@@ -468,10 +478,19 @@ void AppWindow::draw_review_table() {
                 ImGui::TextColored(kGreen, c.is_confirmed_by_override ? "OK (confirmed)" : "OK");
             } else {
                 ImGui::TextColored(kOrange, "Needs Review");
-                if (c.is_resolved() && !c.is_generated_io_header) {
+                if (!c.is_generated_io_header) {
+                    const bool can = s.can_confirm(c);
                     ImGui::SameLine();
+                    ImGui::BeginDisabled(!can);
                     if (ImGui::SmallButton("Confirm")) action = TableAction{TableAction::Kind::Confirm, c.ref, {}};
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Accept the suggested %s", c.footprint_id.c_str());
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        if (can) ImGui::SetTooltip("Accept the suggested %s", c.footprint_id.c_str());
+                        else if (!GuiState::has_valid_suggestion(c))
+                            ImGui::SetTooltip("No footprint suggested: choose one from the list first");
+                        else ImGui::SetTooltip("%s does not fit this part (see the log): choose another footprint",
+                                               c.footprint_id.c_str());
+                    }
                 }
             }
             if (s.overrides.contains(c.ref)) {
@@ -483,11 +502,13 @@ void AppWindow::draw_review_table() {
         ImGui::EndTable();
     }
 
-    // Applied after the loop: each action re-maps and replaces `comps`.
+    // Applied after EndTable(): each action re-maps, which replaces the vector
+    // the loop above iterates. `action` owns its strings for the same reason.
     if (action) {
         switch (action->kind) {
             case TableAction::Kind::Assign: s.assign_footprint(action->ref, action->footprint_id); break;
             case TableAction::Kind::Confirm: s.confirm_component(action->ref); break;
+            case TableAction::Kind::ConfirmAll: s.confirm_all_suggested(); break;
             case TableAction::Kind::Clear: s.clear_override(action->ref); break;
         }
     }

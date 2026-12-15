@@ -1,5 +1,6 @@
 // End-to-end tests: LTspice .asc (Phase 1 parser) -> THT footprint mapping
 // with review lock (Phase 2B).
+#include "asc_builder.hpp"
 #include "footprint/component_mapper.hpp"
 #include "spice/asc_parser.hpp"
 
@@ -303,7 +304,9 @@ SYMATTR Value BC547
     CHECK((d0.unconfirmed_refs() == std::vector<std::string>{"U2", "U3", "X1", "Q2"}));
     CHECK(d0.find("J1") == nullptr);  // no IOPINs
 
-    // BC547 is C-B-E, not the default E-B-C: full custom order.
+    // BC547 is C-B-E, not the default E-B-C: known by part number since
+    // Phase 6C. An explicit full order is still accepted.
+    CHECK(pads_are(g, comp(d0, "Q2"), {"VCC", "O2", "E"}));
     OverrideMap ov;
     ov["U2"] = {};
     ov["U3"] = {};
@@ -324,7 +327,7 @@ SYMATTR Value BC547
     // Bad overrides keep the lock: partial map shorts pad 1, unknown footprint,
     // unknown pin, unknown ref.
     OverrideMap bad;
-    bad["Q2"] = ComponentOverride{std::nullopt, {{"C", 1}}};  // E is still on pad 1
+    bad["Q2"] = ComponentOverride{std::nullopt, {{"C", 3}}};  // E is still on pad 3
     bad["X1"] = ComponentOverride{"DIP-99", {}};
     bad["U2"] = ComponentOverride{std::nullopt, {{"Vcc", 8}}};
     bad["R99"] = {};
@@ -479,6 +482,143 @@ void test_tlc_packages() {
                           "package (single/dual/quad) could not be determined"));
 }
 
+/// Maps a one-part schematic.
+struct OnePart {
+    CircuitGraph graph;
+    MappedDesign design;
+};
+OnePart one_part(const std::string& symbol, const std::string& ref, const std::string& value,
+                 const std::vector<std::string>& nets, const std::string& orient = "R0") {
+    OnePart r{parse_asc(test_asc::AscBuilder{}.part(symbol, ref, value, nets, orient).str()), {}};
+    r.design = ComponentMapper{}.map(r.graph);
+    return r;
+}
+
+// f) Phase 6C: every stock symbol a student is likely to use, pad by pad.
+void test_student_parts() {
+    const std::string to92 = "TO-92_Inline_P2.54mm", to220 = "TO-220_Vertical_P2.54mm";
+    const struct {
+        const char* symbol;
+        const char* ref;
+        const char* value;
+        std::vector<std::string> nets;  // in symbol pin order (see asc_builder.hpp)
+        std::string footprint;
+        std::vector<std::string> pads;
+        const char* orient = "R0";
+    } kCases[] = {
+        {"res2", "R1", "1k", {"A", "B"}, "Resistor_Axial_P7.62mm", {"A", "B"}},
+        {"ind2", "L1", "1m", {"A", "B"}, "Inductor_Axial_P10.16mm", {"A", "B"}},
+        {"schottky", "D1", "1N5819", {"AN", "CA"}, "Diode_Axial_P7.62mm", {"CA", "AN"}},
+        {"varactor", "D2", "MV2201", {"AN", "CA"}, "Diode_Axial_P7.62mm", {"CA", "AN"}},
+        {"pot", "U9", "", {"E1", "E2", "W"}, "Potentiometer_Trimmer_P2.54mm", {"E1", "W", "E2"}},
+        {"Misc\\xtal", "C1", "", {"A", "B"}, "Crystal_HC49_P5.08mm", {"A", "B"}},
+        {"bv", "B1", "V=1", {"P", "N"}, "PinHeader_1x02_P2.54mm", {"P", "N"}},
+        {"bi", "B2", "I=1", {"P", "N"}, "PinHeader_1x02_P2.54mm", {"P", "N"}},
+        {"sw", "S1", "SW", {"A", "B", "C", "D"}, "PinHeader_1x04_P2.54mm", {"A", "B", "C", "D"}},
+        // Transistors: E-B-C / S-G-D in TO-92, C-B-E for BC types, B-C-E and
+        // G-D-S in TO-220; the same when the PNP / PMOS is drawn upside down.
+        {"npn2", "Q1", "2N3904", {"C", "B", "E"}, to92, {"E", "B", "C"}},
+        {"pnp2", "Q2", "2N3906", {"C", "B", "E"}, to92, {"E", "B", "C"}, "M180"},
+        {"npn", "Q3", "BC337", {"C", "B", "E"}, to92, {"C", "B", "E"}},
+        {"pnp", "Q4", "BC557B", {"C", "B", "E"}, to92, {"C", "B", "E"}, "M180"},
+        {"npn", "Q5", "TIP31C", {"C", "B", "E"}, to220, {"B", "C", "E"}},
+        {"nmos", "M1", "2N7000", {"D", "G", "S"}, to92, {"S", "G", "D"}},
+        {"pmos", "M2", "", {"D", "G", "S"}, to92, {"S", "G", "D"}, "M180"},
+        {"nmos", "M3", "IRFZ44N", {"D", "G", "S"}, to220, {"G", "D", "S"}},
+        {"nmos4", "M4", "", {"D", "G", "S", "S"}, to92, {"S", "G", "D"}},
+        {"pmos4", "M5", "", {"D", "G", "S", "VDD"}, to92, {"S", "G", "D"}},
+        {"njf", "J1", "2N3819", {"D", "G", "S"}, to92, {"S", "G", "D"}},
+        {"pjf", "J2", "2N5460", {"D", "G", "S"}, to92, {"S", "G", "D"}},
+        {"Misc\\NE555", "U1", "", {"1", "2", "3", "4", "5", "6", "7", "8"}, "DIP-8",
+         {"1", "2", "3", "4", "5", "6", "7", "8"}},
+        {"Optos\\4N25", "U2", "", {"A", "K", "C", "E", "B"}, "DIP-6", {"A", "K", "", "E", "C", "B"}},
+        {"Optos\\PC817A", "U3", "", {"A", "K", "C", "E"}, "DIP-4", {"A", "K", "E", "C"}},
+        {"7805", "U4", "7805", {"I", "G", "O"}, to220, {"I", "G", "O"}},
+        {"7812", "U5", "", {"I", "G", "O"}, to220, {"I", "G", "O"}},
+        {"7815", "U6", "LM7815CT", {"I", "G", "O"}, to220, {"I", "G", "O"}},
+        {"7905", "U7", "7905", {"I", "G", "O"}, to220, {"G", "I", "O"}},
+        {"7912", "U8", "", {"I", "G", "O"}, to220, {"G", "I", "O"}},
+        {"LM317", "U10", "LM317", {"I", "ADJ", "O"}, to220, {"ADJ", "O", "I"}},
+        {"Opamps\\opamp2", "U11", "LM393", {"P", "N", "VCC", "0", "O"}, "DIP-8",
+         {"O", "N", "P", "0", "", "", "", "VCC"}},
+        {"Opamps\\opamp2", "U12", "LM339", {"P", "N", "VCC", "0", "O"}, "DIP-14",
+         {"O", "", "VCC", "", "", "N", "P", "", "", "", "", "0", "", ""}},
+    };
+    for (const auto& k : kCases) {
+        const OnePart r = one_part(k.symbol, k.ref, k.value, k.nets, k.orient);
+        const MappedComponent& m = comp(r.design, k.ref);
+        const bool ok = m.footprint_id == k.footprint && pads_are(r.graph, m, k.pads);
+        if (!ok) {
+            std::printf("  %s %s: got footprint '%s'\n", k.symbol, k.value, m.footprint_id.c_str());
+            dump(r.design);
+        }
+        CHECK(ok);
+    }
+
+    // A bulk pin wired away from the source cannot be built: say so, but do
+    // not block the part.
+    const OnePart bulk = one_part("pmos4", "M5", "", {"D", "G", "S", "VDD"});
+    CHECK(has_warning(bulk.design, "M5", "bulk"));
+    CHECK(!has_warning(one_part("nmos4", "M4", "", {"D", "G", "S", "S"}).design, "M4", "bulk"));
+    OverrideMap ov;
+    ov["M5"] = ComponentOverride{"TO-220_Vertical_P2.54mm", {}};  // other package, other lead order
+    const MappedDesign power = ComponentMapper{}.map(bulk.graph, ov);
+    CHECK(!power.has_unconfirmed_components() && pads_are(bulk.graph, comp(power, "M5"), {"G", "D", "S"}));
+
+    // The 78L05 is wired the other way round from the 7805.
+    const OnePart small = one_part("7805", "U1", "78L05", {"I", "G", "O"});
+    CHECK(comp(small.design, "U1").footprint_id == to92);
+    CHECK(pads_are(small.graph, comp(small.design, "U1"), {"O", "G", "I"}));
+}
+
+// g) ICs of unknown pinout: pad = numeric pin name, else SpiceOrder, else position.
+void test_generic_ic() {
+    CircuitGraph g = named_ic("74HC04", "", {"a", "b", "c"});
+    const std::uint32_t orders[] = {1, 6, 8};
+    for (std::size_t i = 0; i < 3; ++i) g.components[0].pins[i].spice_order = orders[i];
+    MappedDesign d = ComponentMapper{}.map(g);
+    CHECK(comp(d, "U1").footprint_id == "DIP-8");
+    CHECK(pads_are(g, comp(d, "U1"), {"N_a", "", "", "", "", "N_b", "", "N_c"}));
+
+    std::vector<std::string> names;
+    for (int i = 16; i >= 1; --i) names.push_back(std::to_string(i));  // drawn in reverse order
+    g = named_ic("MyChip", "", names);
+    d = ComponentMapper{}.map(g);
+    CHECK(comp(d, "U1").footprint_id == "DIP-16");
+    CHECK(pad_net(g, comp(d, "U1"), 1) == "N_1" && pad_net(g, comp(d, "U1"), 16) == "N_16");
+
+    names.clear();
+    for (int i = 1; i <= 18; ++i) names.push_back("P" + std::to_string(i));
+    g = named_ic("Bigger", "", names);
+    d = ComponentMapper{}.map(g);
+    CHECK(comp(d, "U1").footprint_id == "DIP-18" && pad_net(g, comp(d, "U1"), 18) == "N_P18");
+    CHECK(comp(d, "U1").pin_to_pad.size() == 18);
+
+    // The chosen SOIC keeps the same numbering.
+    g = named_ic("Chip14", "", {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"});
+    OverrideMap ov;
+    ov["U1"] = ComponentOverride{"SOIC-14", {}};
+    d = ComponentMapper{}.map(g, ov);
+    CHECK(!d.has_unconfirmed_components() && pad_net(g, comp(d, "U1"), 14) == "N_14");
+}
+
+// h) Part of a quad, supply pins wired on one unit only (any unit).
+void test_partial_multi_unit() {
+    for (const bool first : {true, false}) {
+        const std::string vp1 = first ? "VCC" : "", vm1 = first ? "VEE" : "";
+        const std::string vp2 = first ? "" : "VCC", vm2 = first ? "" : "VEE";
+        const CircuitGraph g = parse_asc(test_asc::AscBuilder{}
+                                             .part("Opamps\\opamp2", "U1A", "LM324", {"P1", "N1", vp1, vm1, "O1"})
+                                             .part("Opamps\\opamp2", "U1B", "LM324", {"P2", "N2", vp2, vm2, "O2"})
+                                             .part("Opamps\\opamp2", "U1C", "LM324", {"P3", "N3", "", "", "O3"})
+                                             .str());
+        const MappedDesign d = ComponentMapper{}.map(g);
+        CHECK(comp(d, "U1").footprint_id == "DIP-14" && !has_warning(d, "U1", "would join"));
+        CHECK(pads_are(g, comp(d, "U1"),
+                       {"O1", "N1", "P1", "VCC", "P2", "N2", "O2", "O3", "N3", "P3", "VEE", "", "", ""}));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -488,6 +628,9 @@ int main() {
     test_io_header_split();
     test_instrumentation_amps();
     test_tlc_packages();
+    test_student_parts();
+    test_generic_ic();
+    test_partial_multi_unit();
 
     if (failures == 0) std::printf("component_mapper_test: all checks passed\n");
     else std::printf("component_mapper_test: %d check(s) FAILED\n", failures);

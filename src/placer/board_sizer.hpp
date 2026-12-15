@@ -19,7 +19,12 @@
 //   3. Square side = ⌈√area⌉, then raised to fit:
 //        - the connectors along the four edges between the corner reserves
 //          (each connector's length + one channel + one grid step of
-//          snapping slack);
+//          snapping slack). The connectors are dealt to the edges exactly as
+//          the InitialPlacer will do it (balance_edges()), and the fullest
+//          edge sets the size: an average over the edges would promise room
+//          that four uneven headers cannot use. The corner reserve covers the
+//          M3 keepout and the depth of a connector on the adjacent edge, so
+//          two connectors can never collide in a corner;
 //        - the largest single part;
 //        - the 30.48 mm (12 × 2.54 mm) minimum, which is the smallest board
 //          where two 6 mm corner keepouts and a header still fit per edge.
@@ -40,8 +45,10 @@
 #include "footprint/design_rules.hpp"
 #include "placer/placer_types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace pcb::placer {
 
@@ -56,6 +63,22 @@ struct BoardSize {
 
     friend constexpr bool operator==(const BoardSize&, const BoardSize&) noexcept = default;
 };
+
+/// @brief Deals connectors to the four board edges: longest first, each to the
+///        edge with the least length in use (ties: W, E, S, N). This is the
+///        classic LPT rule, which keeps the fullest edge within 4/3 of the
+///        optimum. Shared by BoardSizer and InitialPlacer so that the size
+///        one computes is the packing the other performs.
+/// @param lengths Edge length each connector needs (nm).
+/// @param[out] load If not null: total length per edge, by BoardEdge value.
+/// @return The edge of each connector, by input index. O(n log n).
+[[nodiscard]] std::vector<BoardEdge> balance_edges(const std::vector<std::int64_t>& lengths,
+                                                   std::array<std::int64_t, 4>* load = nullptr);
+
+/// @return Edge length a connector occupies: its longest side, one routing
+///         channel and one grid step of snapping slack (nm). O(pads).
+[[nodiscard]] std::int64_t edge_length_needed(const footprint::FootprintDef& fp,
+                                              const footprint::DesignRules& rules);
 
 /// @brief Computes the board size for a design: automatic or user override.
 class BoardSizer {

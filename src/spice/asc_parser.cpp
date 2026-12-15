@@ -11,6 +11,7 @@
 #include "spice/asc_parser.hpp"
 
 #include "spice/asc_lexer.hpp"
+#include "spice/part_names.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -131,7 +132,9 @@ namespace {
 // Categories
 // ---------------------------------------------------------------------------
 
-/// @brief SPICE element letter -> category (R, C, L, D, Q/M/J, U/X, V/I).
+/// @brief SPICE element letter -> category (R, C, L, D, Q/M/J, U/X/A, and
+///        the sources V, I, B, E, F, G, H). 'A' is LTspice's own letter for
+///        its digital gates, flip-flops and Schmitt triggers.
 [[nodiscard]] ComponentCategory category_from_prefix(char prefix) noexcept {
     switch (ascii_upper(prefix)) {
         case 'R': return ComponentCategory::Resistor;
@@ -142,9 +145,15 @@ namespace {
         case 'M':
         case 'J': return ComponentCategory::Transistor;
         case 'U':
-        case 'X': return ComponentCategory::IC;
+        case 'X':
+        case 'A': return ComponentCategory::IC;
         case 'V':
-        case 'I': return ComponentCategory::PowerSource;
+        case 'I':
+        case 'B':
+        case 'E':
+        case 'F':
+        case 'G':
+        case 'H': return ComponentCategory::PowerSource;
         default:  return ComponentCategory::Unknown;
     }
 }
@@ -168,43 +177,145 @@ namespace {
     d.prefix = std::move(prefix);
     d.pins = std::move(pins);
     d.builtin = true;
+    for (std::size_t i = 0; i < d.pins.size(); ++i) d.pins[i].spice_order = static_cast<std::uint32_t>(i + 1);
     return d;
 }
 
+/// @brief Pin frames of a single op-amp: opamp / opamp2 / LT1001, and the
+///        UniversalOpAmp family, whose origin is the body centre.
+[[nodiscard]] std::vector<SymbolPinDef> opamp2_frame() {
+    return {{"In+", {-32, 80}}, {"In-", {-32, 48}}, {"V+", {0, 32}}, {"V-", {0, 96}}, {"OUT", {32, 64}}};
+}
+[[nodiscard]] std::vector<SymbolPinDef> universal_opamp_frame() {
+    return {{"In+", {-32, 16}}, {"In-", {-32, -16}}, {"V+", {0, -32}}, {"V-", {0, 32}}, {"OUT", {32, 0}}};
+}
+
 /// @brief The built-in table, created once (thread-safe static init).
-///        Offsets are in the symbol's own frame at R0, y down, as in the .asy files.
+///        Offsets are in the symbol's own frame at R0, y down, as in the .asy
+///        files LTspice installs (checked against LTspice 24). Note pnp and
+///        pmos: their .asy has the collector / drain on TOP like npn / nmos;
+///        schematics show the emitter / source on top because the part is
+///        placed mirrored (M180), which transform_offset() handles. Swapping
+///        the offsets here would therefore invert every real PNP and PMOS.
 [[nodiscard]] const std::vector<SymbolDef>& builtin_symbols() {
     using C = ComponentCategory;
     static const std::vector<SymbolDef> table = [] {
         std::vector<SymbolDef> t;
+        const auto review = [&t] { t.back().needs_review = true; };
         // Two-terminal passives.
         t.push_back(make_def("res", C::Resistor, "R", {{"A", {16, 16}}, {"B", {16, 96}}}));
+        t.push_back(make_def("res2", C::Resistor, "R", {{"A", {16, 0}}, {"B", {16, 64}}}));
         t.push_back(make_def("cap", C::Capacitor, "C", {{"A", {16, 0}}, {"B", {16, 64}}}));
         t.push_back(make_def("polcap", C::PolarizedCapacitor, "C", {{"+", {16, 0}}, {"-", {16, 64}}}));
-        t.push_back(make_def("ind", C::Inductor, "L", {{"A", {16, 16}}, {"B", {16, 96}}}));
+        for (const char* n : {"ind", "ind2"})
+            t.push_back(make_def(n, C::Inductor, "L", {{"A", {16, 16}}, {"B", {16, 96}}}));
         // Diodes: anode on top, cathode below.
-        for (const char* n : {"diode", "led", "zener"})
+        for (const char* n : {"diode", "led", "zener", "schottky", "varactor", "tvsdiode"})
             t.push_back(make_def(n, C::Diode, "D", {{"A", {16, 0}}, {"K", {16, 64}}}));
         // Transistors (SPICE order C,B,E / D,G,S).
-        for (const char* n : {"npn", "pnp"})
+        for (const char* n : {"npn", "pnp", "npn2", "pnp2", "npn3"})
             t.push_back(make_def(n, C::Transistor, "Q",
                                  {{"C", {64, 0}}, {"B", {0, 48}}, {"E", {64, 96}}}));
+        for (const char* n : {"npn4", "pnp4"})  // 4th pin: substrate
+            t.push_back(make_def(n, C::Transistor, "Q",
+                                 {{"C", {64, 0}}, {"B", {0, 48}}, {"E", {64, 96}}, {"S", {64, 48}}}));
         for (const char* n : {"nmos", "pmos"})
             t.push_back(make_def(n, C::Transistor, "M",
                                  {{"D", {48, 0}}, {"G", {0, 80}}, {"S", {48, 96}}}));
+        for (const char* n : {"nmos4", "pmos4"})  // 4th pin: bulk
+            t.push_back(make_def(n, C::Transistor, "M",
+                                 {{"D", {48, 0}}, {"G", {0, 80}}, {"S", {48, 96}}, {"B", {48, 48}}}));
+        for (const char* n : {"njf", "pjf"})
+            t.push_back(make_def(n, C::Transistor, "J",
+                                 {{"D", {48, 0}}, {"G", {0, 64}}, {"S", {48, 96}}}));
+        t.push_back(make_def("mesfet", C::Transistor, "Z",
+                             {{"D", {48, 0}}, {"G", {0, 80}}, {"S", {48, 96}}}));
         // Independent sources.
         t.push_back(make_def("voltage", C::PowerSource, "V", {{"+", {0, 16}}, {"-", {0, 96}}}));
         t.push_back(make_def("current", C::PowerSource, "I", {{"+", {0, 0}}, {"-", {0, 80}}}));
+        for (const char* n : {"battery", "signal"})
+            t.push_back(make_def(n, C::PowerSource, "V", {{"+", {0, 16}}, {"-", {0, 96}}}));
+        t.push_back(make_def("cell", C::PowerSource, "V", {{"+", {0, 0}}, {"-", {0, 64}}}));
+        // Behavioural and controlled sources have no physical part: they
+        // become a header the student may feed, after a review.
+        t.push_back(make_def("bv", C::PowerSource, "B", {{"+", {0, 16}}, {"-", {0, 96}}}));
+        review();
+        t.push_back(make_def("bi", C::PowerSource, "B", {{"+", {0, 0}}, {"-", {0, 80}}}));
+        review();
+        t.push_back(make_def("bi2", C::PowerSource, "B", {{"+", {0, 80}}, {"-", {0, 0}}}));
+        review();
+        t.push_back(make_def("e", C::PowerSource, "E",
+                             {{"+", {0, 16}}, {"-", {0, 96}}, {"P", {-48, 32}}, {"N", {-48, 80}}}));
+        review();
+        t.push_back(make_def("e2", C::PowerSource, "E",
+                             {{"+", {0, 16}}, {"-", {0, 96}}, {"P", {-48, 80}}, {"N", {-48, 32}}}));
+        review();
+        t.push_back(make_def("g", C::PowerSource, "G",
+                             {{"+", {0, 96}}, {"-", {0, 16}}, {"NC+", {-48, 32}}, {"NC-", {-48, 80}}}));
+        review();
+        t.push_back(make_def("g2", C::PowerSource, "G",
+                             {{"+", {0, 96}}, {"-", {0, 16}}, {"NC+", {-48, 80}}, {"NC-", {-48, 32}}}));
+        review();
+        // Voltage-controlled switch: contacts A, B and the control pair.
+        t.push_back(make_def("sw", C::Connector, "S",
+                             {{"A", {0, 16}}, {"B", {0, 96}}, {"NC+", {-48, 80}}, {"NC-", {-48, 32}}}));
+        review();
+        // Small stock parts with a fixed physical counterpart.
+        t.push_back(make_def("pot", C::Resistor, "X", {{"A", {16, 16}}, {"B", {16, 96}}, {"C", {64, 64}}}));
+        review();
+        t.push_back(make_def("xtal", C::Unknown, "C", {{"A", {16, 0}}, {"B", {16, 64}}}));
+        review();
+        t.push_back(make_def("jumper", C::Unknown, "J", {{"+", {-32, 64}}, {"-", {32, 64}}}));
+        review();
+        t.push_back(make_def("ne555", C::IC, "X",
+                             {{"GND", {-112, -96}}, {"TRIG", {-112, -32}}, {"OUT", {-112, 32}}, {"RST", {-112, 96}},
+                              {"CV", {112, 96}}, {"THRS", {112, 32}}, {"DIS", {112, -32}}, {"Vcc", {112, -96}}}));
+        for (const char* n : {"4n25", "4n26", "4n27", "4n28"})
+            t.push_back(make_def(n, C::IC, "X",
+                                 {{"A", {-96, -64}}, {"K", {-96, 32}}, {"C", {96, -64}}, {"E", {96, 0}}, {"B", {96, 32}}}));
+        for (const char* n : {"pc817a", "pc817b", "pc817c", "pc817d"})
+            t.push_back(make_def(n, C::IC, "X",
+                                 {{"A", {-96, -48}}, {"K", {-96, 48}}, {"C", {96, -48}}, {"E", {96, 48}}}));
         // Op-amps (library folder "Opamps\\").
         t.push_back(make_def("opamp", C::IC, "X",
                              {{"In+", {-32, 80}}, {"In-", {-32, 48}}, {"OUT", {32, 64}}}));
-        for (const char* n : {"opamp2", "universalopamp2"})
-            t.push_back(make_def(n, C::IC, "X",
-                                 {{"In+", {-32, 80}}, {"In-", {-32, 48}}, {"V+", {0, 32}},
-                                  {"V-", {0, 96}}, {"OUT", {32, 64}}}));
+        // UniversalOpAmp2 exists in two frames (see choose_frame()); the
+        // opamp2 one is listed here and the other is tried per instance.
+        for (const char* n : {"opamp2", "universalopamp2"}) t.push_back(make_def(n, C::IC, "X", opamp2_frame()));
         return t;
     }();
     return table;
+}
+
+/// @brief Pin frames to try for a part LTspice ships no symbol for. All are
+///        frames of stock symbols (LT108x / LT6654 / LT1790 for the
+///        regulators); a downloaded symbol may use yet another one, which is
+///        why the caller always warns. @return Empty for other families.
+[[nodiscard]] std::vector<std::vector<SymbolPinDef>> assumed_frames(PartFamily f) {
+    const auto copy_of = [](std::string_view stock) { return find_builtin_symbol(stock)->pins; };
+    switch (f) {
+        case PartFamily::Timer555: return {copy_of("ne555")};
+        case PartFamily::Optocoupler4: return {copy_of("pc817a")};
+        case PartFamily::Optocoupler6: return {copy_of("4n25")};
+        case PartFamily::Potentiometer: return {copy_of("pot")};
+        case PartFamily::Crystal: return {copy_of("xtal")};
+        case PartFamily::RegulatorPositive:
+        case PartFamily::RegulatorNegative:
+        case PartFamily::RegulatorAdjustable:
+        case PartFamily::Regulator78L:
+        case PartFamily::Regulator79L: {
+            const std::string third = f == PartFamily::RegulatorAdjustable ? "ADJ" : "GND";
+            const auto frame = [&](std::int32_t x, std::int32_t y) {
+                return std::vector<SymbolPinDef>{{"IN", {-x, 0}, 1}, {third, {0, y}, 2}, {"OUT", {x, 0}, 3}};
+            };
+            return {frame(128, 96), frame(112, 64), frame(128, 112), frame(112, 80)};
+        }
+        case PartFamily::ComparatorSingle:
+        case PartFamily::ComparatorDual:
+        case PartFamily::ComparatorQuad: return {opamp2_frame(), universal_opamp_frame()};
+        case PartFamily::None: break;
+    }
+    return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -492,13 +603,66 @@ private:
         // The stock single op-amp symbols (opamp2, LT1001, TLC2274's unit, ...)
         // share opamp2's pin frame, so assume it rather than drop all five
         // connections. The part stays NeedsReview (not a standard symbol).
-        const std::string key = to_lower(s.symbol);
-        auto it = assumed_opamp_geometry_.find(key);
-        if (it == assumed_opamp_geometry_.end()) {
-            SymbolDef d = *find_builtin_symbol("opamp2");
+        return choose_frame(s, ComponentCategory::IC, {opamp2_frame(), universal_opamp_frame()});
+    }
+
+    /// @brief e. Part-number fallback for a symbol without .asy: the symbol
+    ///        name decides for any part, Value / SpiceModel only for a part
+    ///        that may be an IC. @return The assumed geometry or nullptr.
+    const SymbolDef* part_fallback(const RawSymbol& s, ComponentCategory cat) {
+        PartFamily f = identify_part(s.symbol);
+        if (f == PartFamily::None && (cat == ComponentCategory::IC || cat == ComponentCategory::Unknown)) {
+            f = identify_part(s.value);
+            if (f == PartFamily::None) f = identify_part(s.spice_model);
+        }
+        if (f == PartFamily::None) return nullptr;
+        const ComponentCategory part_cat = f == PartFamily::Potentiometer ? ComponentCategory::Resistor
+                                           : f == PartFamily::Crystal     ? ComponentCategory::Unknown
+                                                                          : ComponentCategory::IC;
+        return choose_frame(s, part_cat, assumed_frames(f));
+    }
+
+    /// @return Number of pins of `pins`, placed like `s`, that touch a wire,
+    ///         a net label or an I/O pin. O(pins · (wires + flags)).
+    [[nodiscard]] std::size_t contacts(const std::vector<SymbolPinDef>& pins, const RawSymbol& s) const {
+        std::size_t n = 0;
+        for (const SymbolPinDef& pd : pins) {
+            const SchPoint t = transform_offset(pd.offset, s.orient);
+            const SchPoint p{s.pos.x + t.x, s.pos.y + t.y};
+            if (std::ranges::any_of(wires_, [&](const RawWire& w) { return on_segment(w.a, w.b, p); }) ||
+                std::ranges::any_of(flags_, [&](const RawFlag& f) { return f.pos == p; }) ||
+                std::ranges::any_of(iopins_, [&](const RawIoPin& i) { return i.pos == p; }))
+                ++n;
+        }
+        return n;
+    }
+
+    /// @brief Picks, among the frames a symbol is known in, the one this
+    ///        instance is evidently drawn with: the student's wires end on the
+    ///        real pins, so the true frame has the most contacts. Ties go to
+    ///        the first frame. @return A definition owned by the parser.
+    const SymbolDef* choose_frame(const RawSymbol& s, ComponentCategory cat,
+                                  const std::vector<std::vector<SymbolPinDef>>& frames) {
+        if (frames.empty()) return nullptr;
+        std::size_t best = 0, best_n = contacts(frames[0], s);
+        for (std::size_t i = 1; i < frames.size(); ++i)
+            if (const std::size_t n = contacts(frames[i], s); n > best_n) {
+                best = i;
+                best_n = n;
+            }
+        // One cached definition per symbol, category and frame. The pin count
+        // and first pin tell apart two families assumed for the same symbol
+        // name because their Values differ.
+        const std::string key = to_lower(s.symbol) + "#" + std::to_string(static_cast<int>(cat)) + "#" +
+                                std::to_string(best) + "#" + std::to_string(frames[best].size()) +
+                                frames[best][0].name + frames[best][1].name;
+        auto it = assumed_geometry_.find(key);
+        if (it == assumed_geometry_.end()) {
+            SymbolDef d;
             d.name = to_lower(symbol_basename(s.symbol));
-            d.builtin = false;
-            it = assumed_opamp_geometry_.emplace(key, std::move(d)).first;
+            d.category = cat;
+            d.pins = frames[best];
+            it = assumed_geometry_.emplace(key, std::move(d)).first;
         }
         return &it->second;
     }
@@ -533,26 +697,41 @@ private:
 
             const SymbolDef* def = resolve_symbol(s.symbol);
             const SymbolDef* standard = find_builtin_symbol(s.symbol);
-            bool assumed_opamp = false;
+            bool assumed_opamp = false, assumed_part = false;
+            // LTspice versions disagree on this symbol's frame: let the wires decide.
+            if (def != nullptr && def->builtin && istarts_with(symbol_basename(s.symbol), "universalopamp"))
+                def = choose_frame(s, def->category, {opamp2_frame(), universal_opamp_frame()});
             if (standard != nullptr) {
                 c.category = standard->category;
-                c.confidence = default_confidence(c.category);
+                c.confidence =
+                    standard->needs_review ? FootprintConfidence::NeedsReview : default_confidence(c.category);
             } else {
                 // Unrecognized symbol: guess a category but always ask the student.
                 char prefix = 0;
                 if (!s.prefix.empty()) prefix = s.prefix.front();
                 else if (def != nullptr && !def->prefix.empty()) prefix = def->prefix.front();
-                else if (s.inst_name.size() > 0) prefix = s.inst_name.front();
+                // A designator is weaker evidence than a SPICE prefix: "B1" may be
+                // a buzzer or a battery, "H1" a header. Only the letters that mean
+                // the same in both worlds are trusted.
+                else if (!s.inst_name.empty() &&
+                         std::string_view{"RCLDQMJUXAVI"}.find(ascii_upper(s.inst_name.front())) !=
+                             std::string_view::npos)
+                    prefix = s.inst_name.front();
                 c.category = looks_like_connector(s.symbol) ? ComponentCategory::Connector
                                                             : category_from_prefix(prefix);
                 c.confidence = FootprintConfidence::NeedsReview;
             }
-            c.is_external_io = is_external_category(c.category);
-
+            if (def == nullptr) {
+                def = part_fallback(s, c.category);
+                assumed_part = def != nullptr;
+                if (assumed_part) c.category = def->category;
+            }
             if (def == nullptr) {
                 def = opamp_fallback(s, c.category);
                 assumed_opamp = def != nullptr;
             }
+            c.is_external_io = is_external_category(c.category);
+
             if (def == nullptr) {
                 const std::string base{symbol_basename(s.symbol)};
                 const bool is_subckt = std::ranges::any_of(
@@ -566,11 +745,21 @@ private:
                     warn(s.line, "symbol '" + s.symbol + "' for " + c.ref +
                                      " not found (.asy missing): assuming the opamp2 pin frame (In+, In-, V+, V-, OUT);"
                                      " provide the .asy next to the schematic to confirm");
+                if (assumed_part) {
+                    std::string names;
+                    for (const SymbolPinDef& pd : def->pins) names += (names.empty() ? "" : ", ") + pd.name;
+                    warn(s.line, "symbol '" + s.symbol + "' for " + c.ref + " not found (.asy missing): assuming pins " +
+                                     names + " at the positions of the closest stock symbol (" +
+                                     std::to_string(contacts(def->pins, s)) + " of " +
+                                     std::to_string(def->pins.size()) +
+                                     " touch a wire); provide the .asy next to the schematic to confirm");
+                }
                 std::uint32_t index = 0;
                 for (const SymbolPinDef& pd : def->pins) {
                     SpicePin p;
                     p.index = ++index;
                     p.name = pd.name;
+                    p.spice_order = pd.spice_order;
                     p.local_offset = pd.offset;
                     const SchPoint t = transform_offset(pd.offset, s.orient);
                     p.position = {s.pos.x + t.x, s.pos.y + t.y};
@@ -611,8 +800,14 @@ private:
 
         // (c) Same-name flags are the same net anywhere on the sheet. Names are
         //     case-insensitive in SPICE, and "0"/"GND" both mean ground.
+        //     "NC" labels mark open pins: joining them would short all of them.
         std::map<std::string, std::uint32_t> by_name;
+        std::set<std::string> merged_grounds;
         for (const RawFlag& f : flags_) {
+            if (is_no_connect_name(f.name)) continue;
+            if (is_ground_name(f.name) && f.name != "0" && !iequals(f.name, "GND") &&
+                merged_grounds.insert(to_lower(f.name)).second)
+                warn(f.line, "net label '" + f.name + "' is treated as ground (net 0)");
             const std::string key = is_ground_name(f.name) ? std::string{kGroundNetName} : to_lower(f.name);
             const std::uint32_t n = node_at(f.pos);
             auto [it, inserted] = by_name.emplace(key, n);
@@ -705,11 +900,21 @@ private:
             if (!drop[i]) kept.push_back(std::move(work_[i]));
         work_ = std::move(kept);
 
-        // Duplicate designators (after consolidation).
-        std::set<std::string> seen;
-        for (const WorkComponent& w : work_)
-            if (!seen.insert(to_lower(w.comp.ref)).second)
-                warn(w.line, "duplicate reference designator '" + w.comp.ref + "'");
+        // Duplicate designators (after consolidation). Everything downstream
+        // (overrides, DRC pins, KiCad references) is keyed by designator, so
+        // the later part gets a free name instead of shadowing the first.
+        std::set<std::string> taken, seen;
+        for (const WorkComponent& w : work_) taken.insert(to_lower(w.comp.ref));
+        for (WorkComponent& w : work_) {
+            if (seen.insert(to_lower(w.comp.ref)).second) continue;
+            const std::string old = w.comp.ref;
+            for (int n = 2;; ++n) {
+                w.comp.ref = old + "_" + std::to_string(n);
+                if (taken.insert(to_lower(w.comp.ref)).second) break;
+            }
+            seen.insert(to_lower(w.comp.ref));
+            warn(w.line, "duplicate reference designator '" + old + "' renamed to '" + w.comp.ref + "'");
+        }
     }
 
     // -- 5. nets ----------------------------------------------------------------
@@ -722,6 +927,7 @@ private:
         std::map<std::uint32_t, std::string> label_of;
         std::set<std::string> label_names;
         for (const RawFlag& f : flags_) {
+            if (is_no_connect_name(f.name)) continue;
             const std::string name = is_ground_name(f.name) ? std::string{kGroundNetName} : f.name;
             label_names.insert(to_lower(name));
             const std::uint32_t root = dsu_.find(node_at(f.pos));
@@ -801,6 +1007,7 @@ private:
         // Labels that reach no component.
         std::set<std::uint32_t> reported;
         for (const RawFlag& f : flags_) {
+            if (is_no_connect_name(f.name)) continue;
             const std::uint32_t root = dsu_.find(node_at(f.pos));
             if (!net_of_root.contains(root) && reported.insert(root).second)
                 warn(f.line, "net label '" + f.name + "' is not connected to any component pin");
@@ -818,6 +1025,8 @@ private:
             std::map<std::string, const SpicePin*> first_by_name;
             for (const SpicePin& p : c.pins) {
                 if (p.name.empty() || ascii_upper(p.name.front()) != 'V') continue;
+                // Supply drawn on one unit only: the others' open pins agree by default.
+                if (const LogicalNet& n = g_.nets[p.net.index()]; n.pins.size() == 1 && !n.is_labeled) continue;
                 auto [it, inserted] = first_by_name.emplace(p.name, &p);
                 if (!inserted && it->second->net != p.net)
                     warn(0, "supply pin " + p.name + " of " + c.ref + " is on net '" +
@@ -836,7 +1045,7 @@ private:
     std::vector<RawSymbol> symbols_;  // `current` is reset before every push_back
 
     std::map<std::string, std::optional<SymbolDef>> symbol_cache_;
-    std::map<std::string, SymbolDef>                assumed_opamp_geometry_;  ///< lower(symbol) -> opamp2 pins
+    std::map<std::string, SymbolDef>                assumed_geometry_;  ///< see choose_frame()
     /// Recursive .asy index per root (generic path string), built on first use.
     std::map<std::string, std::map<std::string, std::vector<std::filesystem::path>>> asy_index_;
     std::vector<WorkComponent>                      work_;
@@ -865,7 +1074,10 @@ std::vector<std::filesystem::path> ltspice_library_symbol_dirs() {
         return std::nullopt;
     };
     if (auto la = env("LOCALAPPDATA")) cands.push_back(*la / "LTspice" / "lib" / "sym");
-    if (auto up = env("USERPROFILE")) cands.push_back(*up / "Documents" / "LTspiceXVII" / "lib" / "sym");
+    if (auto up = env("USERPROFILE")) {
+        cands.push_back(*up / "Documents" / "LTspiceXVII" / "lib" / "sym");
+        cands.push_back(*up / "Documents" / "LTspice" / "lib" / "sym");
+    }
     cands.emplace_back("C:/Program Files/LTC/LTspiceXVII/lib/sym");
     cands.emplace_back("C:/Program Files/ADI/LTspice/lib/sym");
     std::vector<fs::path> out;
@@ -882,8 +1094,9 @@ bool looks_like_opamp_part(std::string_view text) noexcept {
     std::string l{base};
     for (char& c : l) c = ascii_lower(c);
     if (l.find("opamp") != std::string::npos) return true;
-    static constexpr std::string_view kPrefixes[] = {"tl07",   "tl08",   "tlc227", "lm358", "lm324", "lm741",
-                                                     "ne5532", "ad8",    "lt1",    "mcp6",  "opa"};
+    static constexpr std::string_view kPrefixes[] = {
+        "tl06",  "tl07",   "tl08",   "tlc07",  "tlc08",  "tlc22", "tlc27", "lm358", "lm324", "lm741", "lm2902", "lm2904",
+        "lm833", "lm4562", "ne5532", "ne5534", "rc4558", "op07",  "op27",  "op37",  "ad8",   "lt1",   "mcp6",   "opa"};
     return std::ranges::any_of(kPrefixes, [&](std::string_view p) { return l.starts_with(p); });
 }
 
@@ -937,6 +1150,14 @@ std::optional<SymbolDef> parse_asy(std::string_view raw_bytes, std::string_view 
     });
     for (PinWork& p : pins) {
         if (p.def.name.empty()) p.def.name = std::to_string(p.seq + 1);
+        if (p.order > 0) p.def.spice_order = static_cast<std::uint32_t>(p.order);
+        // ICs often repeat a name (two GND pins, several NC). Later stages key
+        // pins by name, so repeats get a suffix; the first keeps its name.
+        const std::string base = p.def.name;
+        const auto used = [&] {
+            return std::ranges::any_of(d.pins, [&](const SymbolPinDef& q) { return q.name == p.def.name; });
+        };
+        for (int n = 2; used(); ++n) p.def.name = base + "#" + std::to_string(n);
         d.pins.push_back(std::move(p.def));
     }
     if (const SymbolDef* b = find_builtin_symbol(name)) d.category = b->category;
@@ -951,11 +1172,14 @@ CircuitGraph parse_asc(std::string_view raw_bytes, const AscParseOptions& option
 }
 
 CircuitGraph parse_asc_file(const std::filesystem::path& path, AscParseOptions options) {
+    std::error_code ec;  // on Linux a directory opens fine and only fails on read
+    if (std::filesystem::is_directory(path, ec)) throw AscError("not a file: " + path.string());
     const auto bytes = read_file_bytes(path);
     if (!bytes) throw AscError("cannot read LTspice schematic: " + path.string());
     // The schematic's folder tree first: sym/, symbols/, vendor sub-folders.
-    if (path.has_parent_path())
-        options.recursive_symbol_roots.insert(options.recursive_symbol_roots.begin(), path.parent_path());
+    // "amp.asc" without a folder means the current directory.
+    options.recursive_symbol_roots.insert(options.recursive_symbol_roots.begin(),
+                                          path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."});
     return parse_asc(*bytes, options);
 }
 

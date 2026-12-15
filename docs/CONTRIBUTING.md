@@ -20,6 +20,7 @@ plus SOIC-8 / SOIC-14 surface-mount op-amps since Phase 6B), fully offline. It i
 | 5C    | Board canvas, 1-layer deadlock dialog, 2-layer Gerber/drill, static build | `src/gui/`, `src/export/fabrication_exporter.*` | done |
 | 6A    | Native file browser, drag-and-drop `.asc`, layer clarity + DRC markers, post-route connectivity/DRC checker, op-amp pin audit | `src/gui/file_dialog.*`, `src/gui/`, `src/router/drc_checker.*`, `src/spice/`, `src/footprint/` | done |
 | 6B    | Recursive `.asy` discovery + op-amp name fallback, zero-pin IC guard, SOIC-8/SOIC-14 SMD op-amps (footprints, pinouts, 0.127 mm router grid, single-layer lands in router/DRC/Gerber/drill/KiCad/canvas) | `src/spice/asc_parser.*`, `src/footprint/`, `src/router/board_bridge.*`, `src/router/drc_checker.*`, `src/export/`, `src/gui/` | done |
+| 6C    | Student schematics: crash-free review table + "Confirm All Suggested", load errors, more LTspice symbols and part families (555, regulators, optocouplers, comparators, transistors by lead name, generic N-pin ICs), partial multi-unit ICs, decoupling capacitors placed at their IC supply pins, connectors balanced over four edges | `src/gui/`, `src/spice/asc_parser.*`, `src/spice/part_names.*`, `src/footprint/`, `src/placer/decoupling.*`, `src/placer/`, `tests/student_circuits_test.cpp`, `tests/asc_builder.hpp` | done |
 
 ## Quality standard (required for every commit, and for Phases 3 to 6)
 
@@ -103,6 +104,20 @@ Phase-specific topics that must be documented this way:
     Gerber, KiCad writer and canvas, and why a land never bridges layers;
   - the 0.127 mm router grid and the access-node clearance arithmetic for
     1.27 mm pitch lands; the LabDIY + SMD warning.
+- **Phase 6C (Student schematics / decoupling):**
+  - review-table actions are collected while the table is drawn and applied
+    after `ImGui::EndTable()`; every `GuiState` action copies what it needs
+    from `mapped_design` before `remap()` replaces it;
+  - what a failed or different schematic load resets (`reset_results()`);
+  - where each built-in symbol's pin coordinates come from (the `.asy` files
+    of LTspice 24). In `pnp.asy` / `pmos.asy` the collector / drain is at the
+    top; students mirror the symbol, so the table must not be "corrected";
+  - pinouts by role name per part family and package, and the fallback order
+    for unknown ICs: numeric pin names, `SpiceOrder`, pin position;
+  - when an open supply pin of a second unit is ignored;
+  - the supply net and supply pin rules, the pairing order, and the proximity
+    cost `w·d + 4w·max(0, d − 12.7 mm)` with its extra annealing moves;
+  - `balance_edges()`, shared by `BoardSizer` and `InitialPlacer`.
 
 ### 3. Zero warnings, all tests passing
 

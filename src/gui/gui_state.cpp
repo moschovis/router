@@ -58,8 +58,36 @@ namespace {
 }
 
 [[nodiscard]] bool is_builtin_selectable(std::string_view id) {
+    if (id.empty()) return false;
     const footprint::FootprintDef* f = footprint::find_footprint(id);
     return f != nullptr && !f->is_keepout_only;
+}
+
+/// @brief A path as a user pastes it: surrounding blanks removed, and the
+///        double quotes of Explorer's "Copy as path" too. O(n).
+[[nodiscard]] std::string clean_path(std::string_view s) {
+    const auto junk = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"'; };
+    while (!s.empty() && junk(s.front())) s.remove_prefix(1);
+    while (!s.empty() && junk(s.back())) s.remove_suffix(1);
+    return std::string{s};
+}
+
+/// @brief Parses a schematic, turning every unusable input into an exception
+///        with a message for the log panel.
+/// @throws std::runtime_error (no path, directory, missing file, no parts),
+///         spice::AscError (unreadable file).
+[[nodiscard]] spice::CircuitGraph parse_checked(const std::string& path) {
+    if (path.empty()) throw std::runtime_error("no file name given");
+    const std::filesystem::path p = utf8_path(path);
+    std::error_code ec;  // the non-throwing overloads: a bad drive letter is not exceptional here
+    if (std::filesystem::is_directory(p, ec))
+        throw std::runtime_error("this is a folder, not an LTspice .asc schematic");
+    if (!std::filesystem::exists(p, ec)) throw std::runtime_error("file not found");
+    spice::CircuitGraph g = spice::parse_asc_file(p);
+    // An empty file, a blank sheet and a file of another format all end here:
+    // the lexer skips unknown records, so nothing but the part count tells.
+    if (g.components.empty()) throw std::runtime_error("the file contains no LTspice components (empty schematic?)");
+    return g;
 }
 
 }  // namespace
@@ -393,10 +421,32 @@ void GuiState::log(std::string_view message) {
                            log_messages.begin() + static_cast<std::ptrdiff_t>(log_messages.size() - kMaxLogLines));
 }
 
-bool GuiState::load_schematic(const std::string& path) {
+void GuiState::reset_results() {
+    placed_board = {};
+    routing_result = {};
+    jumper_result = {};
+    pour_result = {};
+    outputs = {};
+    pipeline_executed = routing_complete = false;
+    board_paths.clear();
+    board_jumpers.clear();
+    board_layer_count = 0;
+    unrouted_nets.clear();
+    deadlock_pending = incomplete_export = false;
+    drc_report = {};
+    drc_ran = false;
+    ++result_generation;  // the canvas drops its cached geometry
+}
+
+bool GuiState::load_schematic(const std::string& raw_path) {
+    // A copy, because the caller may pass state.asc_path itself.
+    const std::string path = clean_path(raw_path);
     try {
-        spice::CircuitGraph g = spice::parse_asc_file(utf8_path(path));
-        if (path != asc_path) overrides.clear();  // a different design: old decisions do not apply
+        spice::CircuitGraph g = parse_checked(path);
+        if (path != asc_path) {  // a different design: old decisions and the old board do not apply
+            overrides.clear();
+            reset_results();
+        }
         asc_path = path;
         circuit = std::move(g);
         schematic_loaded = true;
@@ -405,6 +455,15 @@ bool GuiState::load_schematic(const std::string& path) {
         log("Loaded " + path + ": " + std::to_string(circuit.components.size()) + " components, " +
             std::to_string(circuit.nets.size()) + " nets, " + std::to_string(circuit.external_ports.size()) +
             " external ports, " + std::to_string(circuit.warnings.size()) + " parser warnings");
+        for (std::size_t i = 0; i < circuit.warnings.size(); ++i) {
+            if (i == kMaxLoggedWarnings) {
+                log("... and " + std::to_string(circuit.warnings.size() - i) + " more parser warnings");
+                break;
+            }
+            const spice::ParseWarning& w = circuit.warnings[i];
+            log("WARNING: " + (w.line > 0 ? "line " + std::to_string(w.line) + ": " : std::string{}) + w.message);
+        }
+        log_map_warnings({});
         if (const std::size_t n = unconfirmed_count(); n > 0)
             log(std::to_string(n) + " component(s) need review: " + join(mapped_design.unconfirmed_refs()));
         return true;
@@ -412,12 +471,22 @@ bool GuiState::load_schematic(const std::string& path) {
         schematic_loaded = false;
         circuit = {};
         mapped_design = {};
-        pipeline_executed = false;
+        reset_results();  // also closes a pending deadlock dialog: its design is gone
         suggested_width_mm = suggested_height_mm = 0.0f;
         last_error_message = std::string{"Cannot load "} + path + ": " + e.what();
         log("ERROR: " + last_error_message);
         return false;
     }
+}
+
+void GuiState::log_map_warnings(std::string_view ref) {
+    std::size_t n = 0;
+    for (const footprint::MapWarning& w : mapped_design.warnings) {
+        if (!ref.empty() && !spice::iequals(w.ref, ref)) continue;
+        if (++n > kMaxLoggedWarnings) continue;
+        log("WARNING: " + (w.ref.empty() ? std::string{} : w.ref + ": ") + w.message);
+    }
+    if (n > kMaxLoggedWarnings) log("... and " + std::to_string(n - kMaxLoggedWarnings) + " more mapping warnings");
 }
 
 void GuiState::remap() {
@@ -449,6 +518,11 @@ void GuiState::snap_custom_size() {
     custom_height_mm = nm_to_mm_f(b.height_nm);
 }
 
+// Lifetime rule of the three functions below: remap() REPLACES mapped_design,
+// so every pointer, reference or string_view into it dies there (`ref` itself
+// may be such a view). Anything needed afterwards is copied first; `c` points
+// into `circuit`, which remap() only reads, and stays valid.
+
 bool GuiState::assign_footprint(std::string_view ref, std::string_view footprint_id) {
     if (!schematic_loaded || !is_builtin_selectable(footprint_id)) return false;
     const spice::SpiceComponent* c = circuit.find_component(ref);
@@ -458,6 +532,7 @@ bool GuiState::assign_footprint(std::string_view ref, std::string_view footprint
     o.footprint_id = std::string{footprint::find_footprint(footprint_id)->id};
     remap();
     log("Footprint of " + c->ref + " set to " + *o.footprint_id);
+    log_if_still_locked(c->ref);
     return true;
 }
 
@@ -465,16 +540,59 @@ bool GuiState::confirm_component(std::string_view ref) {
     if (!schematic_loaded) return false;
     const spice::SpiceComponent* c = circuit.find_component(ref);
     const footprint::MappedComponent* m = mapped_design.find(ref);
-    if (c == nullptr || m == nullptr || !m->is_resolved()) return false;
+    if (c == nullptr || m == nullptr) return false;
+    if (!has_valid_suggestion(*m)) {
+        log("Cannot confirm " + c->ref + ": no footprint is suggested; choose one from the list first");
+        return false;
+    }
+    const std::string footprint_id = m->footprint_id;  // `m` dangles after remap()
     overrides.try_emplace(c->ref);  // presence alone confirms the suggestion
     remap();
-    log("Confirmed " + c->ref + " as " + m->footprint_id);
+    log("Confirmed " + c->ref + " as " + footprint_id);
+    log_if_still_locked(c->ref);
     return true;
+}
+
+void GuiState::log_if_still_locked(std::string_view ref) {
+    const footprint::MappedComponent* m = mapped_design.find(ref);
+    if (m != nullptr && m->confidence == spice::FootprintConfidence::NeedsReview) log_map_warnings(ref);
+}
+
+std::size_t GuiState::confirm_all_suggested() {
+    if (!schematic_loaded) return 0;
+    // Collect first, then re-map once: O(n) maps would be O(n²) pins of work,
+    // and the loop would iterate the vector remap() replaces.
+    std::vector<std::string> refs;
+    for (const footprint::MappedComponent& m : mapped_design.components)
+        if (can_confirm(m)) refs.push_back(m.ref);
+    if (refs.empty()) return 0;
+    for (const std::string& ref : refs) overrides.try_emplace(ref);
+    remap();
+    const std::vector<std::string> left = mapped_design.unconfirmed_refs();
+    const std::size_t confirmed = static_cast<std::size_t>(std::ranges::count_if(
+        refs, [&](const std::string& r) { return std::ranges::find(left, r) == left.end(); }));
+    log("Confirmed " + std::to_string(confirmed) + " suggested footprint(s): " + join(refs));
+    if (!left.empty()) log(std::to_string(left.size()) + " component(s) still need review: " + join(left));
+    return confirmed;
+}
+
+bool GuiState::has_valid_suggestion(const footprint::MappedComponent& m) noexcept {
+    return !m.footprint_id.empty() && m.is_resolved() && !m.footprint->pads.empty();
+}
+
+bool GuiState::can_confirm(const footprint::MappedComponent& m) const {
+    return m.confidence == spice::FootprintConfidence::NeedsReview && !m.is_generated_io_header &&
+           has_valid_suggestion(m) && !overrides.contains(m.ref);
+}
+
+std::size_t GuiState::confirmable_count() const {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        mapped_design.components, [&](const footprint::MappedComponent& m) { return can_confirm(m); }));
 }
 
 bool GuiState::clear_override(std::string_view ref) {
     const spice::SpiceComponent* c = circuit.find_component(ref);
-    if (c == nullptr || overrides.erase(c->ref) == 0) return false;
+    if (!schematic_loaded || c == nullptr || overrides.erase(c->ref) == 0) return false;
     remap();
     log("Override of " + c->ref + " cleared");
     return true;

@@ -5,7 +5,9 @@
 // LTspice symbol pin offsets and the R/M transforms; the expected nets are
 // therefore an independent check of the Union-Find reconstruction.
 #include "spice/asc_lexer.hpp"
+#include "asc_builder.hpp"
 #include "spice/asc_parser.hpp"
+#include "spice/part_names.hpp"
 #include "spice/circuit_graph.hpp"
 
 #include <algorithm>
@@ -546,6 +548,74 @@ void test_utf16_input() {
     CHECK(decode_asc_bytes(asc_utf8).source_encoding == TextEncoding::Utf8);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6C: what student schematics contain besides the basics
+// ---------------------------------------------------------------------------
+void test_student_schematics() {
+    // Ground aliases and letter case name one net; NC is not a net.
+    const CircuitGraph g = parse_asc(test_asc::AscBuilder{}
+                                         .part("res", "R1", "1k", {"vcc", "0"})
+                                         .part("res", "R2", "1k", {"VCC", "GND"})
+                                         .part("res", "R3", "1k", {"Vcc", "AGND"})
+                                         .part("res", "R4", "1k", {"NC", "DGND"})
+                                         .part("res", "R5", "1k", {"NC", "com"})
+                                         .line("TEXT 0 900 Left 2 !.dc V1 0 5 0.1\\n.ac dec 10 1 1Meg")
+                                         .line("TEXT 0 932 Left 2 !.options reltol=1e-4")
+                                         .line("WIRE 5000 3000 5100 3000")
+                                         .str());
+    dump_warnings(g);
+    CHECK(net_is(g, "VCC", {{"R1", 1}, {"R2", 1}, {"R3", 1}}));
+    CHECK(net_of_pin_is(g, "R1", "B", {{"R1", 2}, {"R2", 2}, {"R3", 2}, {"R4", 2}, {"R5", 2}}));
+    CHECK(g.net_of("R4", "A") != g.net_of("R5", "A"));  // two open pins, not joined
+    CHECK(has_warning_containing(g, "AGND"));           // merging two grounds is worth a word
+
+    // A designator used twice: both parts survive.
+    const CircuitGraph twice = parse_asc(
+        test_asc::AscBuilder{}.part("res", "R1", "1k", {"A", "B"}).part("res", "R1", "2k", {"B", "C"}).str());
+    CHECK(twice.components.size() == 2 && twice.find_component("R1") != nullptr);
+    CHECK(!twice.warnings.empty());
+
+    // PNP / PMOS .asy files have the collector / drain at the top; mirrored
+    // with M180 the emitter / source is. Both must bind by name.
+    for (const char* orient : {"R0", "M180"}) {
+        const CircuitGraph t = parse_asc(test_asc::AscBuilder{}
+                                             .part("pnp", "Q1", "2N3906", {"NC1", "NB", "NE"}, orient)
+                                             .part("pmos", "M1", "BS250", {"ND", "NG", "NS"}, orient)
+                                             .str());
+        CHECK(t.net_of("Q1", "C") == "NC1" && t.net_of("Q1", "B") == "NB" && t.net_of("Q1", "E") == "NE");
+        CHECK(t.net_of("M1", "D") == "ND" && t.net_of("M1", "G") == "NG" && t.net_of("M1", "S") == "NS");
+    }
+
+    // Folders and missing files are errors with a message, not crashes.
+    for (const auto& bad : {std::filesystem::temp_directory_path(), std::filesystem::path{"no_such_file.asc"}}) {
+        bool threw = false;
+        try { (void)parse_asc_file(bad); } catch (const AscError& e) { threw = std::string{e.what()}.size() > 5; }
+        CHECK(threw);
+    }
+}
+
+void test_part_names() {
+    using pcb::spice::identify_part;
+    using F = pcb::spice::PartFamily;
+    const std::pair<const char*, F> kCases[] = {
+        {"NE555", F::Timer555},        {"LM555CN", F::Timer555},       {"TLC555", F::Timer555},
+        {"4N25", F::Optocoupler6},     {"PC817", F::Optocoupler4},     {"PC817C", F::Optocoupler4},
+        {"7805", F::RegulatorPositive}, {"LM7812CT", F::RegulatorPositive}, {"7815", F::RegulatorPositive},
+        {"7905", F::RegulatorNegative}, {"LM7912", F::RegulatorNegative},
+        {"LM317", F::RegulatorAdjustable}, {"LM317T", F::RegulatorAdjustable},
+        {"78L05", F::Regulator78L},    {"79L12", F::Regulator79L},
+        {"LM393", F::ComparatorDual},  {"LM339N", F::ComparatorQuad},  {"LM311", F::ComparatorSingle},
+        {"potentiometer", F::Potentiometer}, {"xtal", F::Crystal},     {"crystal", F::Crystal},
+        // Plain values and other parts must not match.
+        {"10k", F::None}, {"100n", F::None}, {"", F::None}, {"4k7", F::None}, {"1Meg", F::None},
+        {"TL072", F::None}, {"2N7000", F::None}, {"1N4148", F::None}, {"LM324", F::None},
+    };
+    for (const auto& [text, family] : kCases) {
+        if (identify_part(text) != family) std::printf("  wrong family for '%s'\n", text);
+        CHECK(identify_part(text) == family);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +627,8 @@ int main() {
     test_flags_iopins_orientations();
     test_unknown_symbols_and_subckt();
     test_utf16_input();
+    test_student_schematics();
+    test_part_names();
 
     if (failures == 0) std::printf("spice_parser_test: all checks passed\n");
     else std::printf("spice_parser_test: %d check(s) FAILED\n", failures);

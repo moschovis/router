@@ -23,9 +23,15 @@
 //      (distance ∈ [edge, edge + 2.54 mm)). It then slides along the edge,
 //      from its low end (south / west corner) upwards, to the first legal
 //      grid position: first-fit packing, so long headers share an edge.
-//      Edges are tried least-populated first (ties: W, E, S, N) to spread
-//      connectors around the board.
-//   2. Interior parts, largest extent area first (hardest to fit). Candidate
+//      balance_edges() deals the connectors to the four edges (least used
+//      length first; ties: W, E, S, N), which spreads them evenly; the other
+//      edges are tried, emptiest first, only if the chosen one is blocked.
+//   2. ICs with decoupling capacitors (decoupling.hpp), largest first: the IC
+//      is placed like any interior part, then at once its capacitors, each on
+//      the legal grid pose whose rail pad is closest to the supply pin it
+//      serves. Placing all ICs before any capacitor would let a neighbouring
+//      IC take the space next to the pin.
+//   3. Remaining interior parts, largest extent area first (hardest to fit). Candidate
 //      grid points are visited in order of distance from the board centre, so
 //      the circuit clusters in the middle, leaving a routing ring towards the
 //      perimeter connectors. At each point Deg0 then Deg90 is tried with the
@@ -34,7 +40,7 @@
 //   clearance, at least one routing channel (min_component_gap_nm) away from
 //   every placed extent, and not entering any keepout circle.
 //
-// Complexity: O(n_int · G · n) for G = (W/2.54 mm + 1)(H/2.54 mm + 1) grid
+// Complexity: O(n_caps · 1250 · n) for the capacitors, plus O(n_int · G · n) for G = (W/2.54 mm + 1)(H/2.54 mm + 1) grid
 // points, plus O(n_anch · (W + H)/2.54 mm · n) — milliseconds for hobby boards.
 //
 // Units & coordinate conventions

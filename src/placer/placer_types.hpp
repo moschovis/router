@@ -216,6 +216,19 @@ struct PlacerConfig {
     /// Largest translate move, in grid units (2.54 mm each).
     int max_translate_grid_steps = 3;
 
+    // -- Decoupling capacitors (Phase 6C, see decoupling.hpp) -----------------------
+
+    /// Weight of the proximity term relative to HPWL: each nm between a
+    /// decoupling capacitor and its IC supply pin costs this many nm of wire
+    /// length. 2.0 outweighs the pull of the (board-wide) supply and ground
+    /// nets without letting the capacitors dictate the rest of the layout.
+    /// 0 disables the term.
+    double decoupling_weight = 2.0;
+
+    /// Distance (Manhattan, pad to pad) up to which a capacitor counts as
+    /// close: 12.70 mm = 5 grid units. Every nm beyond costs 4× as much more.
+    std::int64_t decoupling_target_nm = 5 * kPlacementPitch;
+
     /// Run the annealer in AutoPlacer (false => return the initial layout).
     bool enable_annealing = true;
 

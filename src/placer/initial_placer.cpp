@@ -5,11 +5,15 @@
 //        checks (see initial_placer.hpp for the algorithm).
 #include "placer/initial_placer.hpp"
 
+#include "placer/decoupling.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -87,6 +91,40 @@ private:
     return v;
 }
 
+/// @return Local position of a pad at a placer rotation. The pad must exist.
+[[nodiscard]] Pt local_pad(const footprint::FootprintDef& fp, std::uint32_t pin, Rotation90 r) {
+    return footprint::rotate(fp.find_pad(pin)->pos, to_footprint_rotation(r));
+}
+
+/// @brief Legal pose of a decoupling capacitor closest to its supply pin:
+///        minimises the Manhattan distance between its pad `pin` and `target`
+///        over all grid origins within ±12 grid units and both rotations.
+///        Ties: smaller Euclidean distance, then scan order (deterministic).
+/// @return The pose, or nullopt if nothing nearby is free. O(1250 · n).
+[[nodiscard]] std::optional<std::pair<Pt, Rotation90>> seat_near(const Layout& L, const footprint::FootprintDef& fp,
+                                                                 std::uint32_t pin, Pt target) {
+    constexpr std::int64_t kReach = 12;
+    std::optional<std::pair<Pt, Rotation90>> best;
+    std::tuple<std::int64_t, Wide> best_key;
+    for (const Rotation90 r : {Rotation90::Deg0, Rotation90::Deg90}) {
+        const Box ext = local_extent(fp, r);
+        const Pt pad = local_pad(fp, pin, r);
+        // SMD supply pins lie off the 2.54 mm grid: snap the origin, not the pad.
+        const Pt base{snap_nearest(target.x - pad.x), snap_nearest(target.y - pad.y)};
+        for (std::int64_t dy = -kReach; dy <= kReach; ++dy)
+            for (std::int64_t dx = -kReach; dx <= kReach; ++dx) {
+                const Pt o{base.x + dx * P, base.y + dy * P};
+                const Pt at = o + pad;
+                const std::tuple key{std::abs(at.x - target.x) + std::abs(at.y - target.y), dist2(at, target)};
+                if (best && !(key < best_key)) continue;  // cheap test first
+                if (!L.legal(translated(ext, o))) continue;
+                best = {o, r};
+                best_key = key;
+            }
+    }
+    return best;
+}
+
 /// @brief Tries to put an anchored part against one edge. @return The origin, if legal.
 [[nodiscard]] std::optional<Pt> anchor_on_edge(const Layout& L, const Box& ext, BoardEdge edge) {
     const std::int64_t e = L.edge();
@@ -160,12 +198,18 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
     };
     std::ranges::stable_sort(anchored, [&](std::size_t a, std::size_t b) { return longest(a) > longest(b); });
 
-    std::array<int, 4> per_edge{};  // parts already on W, E, S, N
-    for (const std::size_t i : anchored) {
+    std::vector<std::int64_t> lengths;
+    for (const std::size_t i : anchored) lengths.push_back(edge_length_needed(*comps[i].footprint, rules_));
+    const std::vector<BoardEdge> planned = balance_edges(lengths);
+
+    std::array<std::int64_t, 4> used{};  // edge length in use on W, E, S, N
+    for (std::size_t k = 0; k < anchored.size(); ++k) {
+        const std::size_t i = anchored[k];
         const footprint::MappedComponent& m = comps[i];
         std::array<BoardEdge, 4> order{BoardEdge::West, BoardEdge::East, BoardEdge::South, BoardEdge::North};
         std::ranges::stable_sort(order, [&](BoardEdge a, BoardEdge b) {
-            return per_edge[static_cast<int>(a)] < per_edge[static_cast<int>(b)];
+            if ((a == planned[k]) != (b == planned[k])) return a == planned[k];
+            return used[static_cast<std::size_t>(a)] < used[static_cast<std::size_t>(b)];
         });
         bool done = false;
         for (const BoardEdge edge : order) {
@@ -174,7 +218,7 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
             if (const auto o = anchor_on_edge(L, ext, edge)) {
                 L.occupy(translated(ext, *o));
                 placed[i] = PlacedComponent{m, *o, rot, edge};
-                ++per_edge[static_cast<int>(edge)];
+                used[static_cast<std::size_t>(edge)] += lengths[k];
                 done = true;
                 break;
             }
@@ -182,7 +226,7 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
         if (!done) fail(m, "anchor");
     }
 
-    // -- 2. Interior parts, largest first, centre-out ----------------------------
+    // -- 2./3. Interior parts, largest first, centre-out -------------------------
     auto area = [&](std::size_t i) {
         const Box e = comps[i].footprint->extent();
         return Wide{e.width()} * e.height();
@@ -203,7 +247,7 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
         return a.x < b.x;
     });
 
-    for (const std::size_t i : interior) {
+    const auto place_interior = [&](std::size_t i) {
         const footprint::MappedComponent& m = comps[i];
         const std::array<Rotation90, 2> rots{Rotation90::Deg0, Rotation90::Deg90};
         std::array<Box, 2> ext{};
@@ -229,7 +273,26 @@ PlacedBoard InitialPlacer::place(const footprint::MappedDesign& design, BoardSiz
             if (done) break;
         }
         if (!done) fail(m, "place");
+    };
+
+    // ICs that own decoupling capacitors, each followed by its capacitors.
+    const std::vector<DecouplingPair> pairs = find_decoupling_pairs(design);
+    for (const std::size_t i : interior) {
+        if (std::ranges::none_of(pairs, [&](const DecouplingPair& p) { return p.ic == i; })) continue;
+        place_interior(i);
+        const PlacedComponent& ic = *placed[i];
+        for (const DecouplingPair& p : pairs) {
+            if (p.ic != i) continue;
+            const Pt pin = ic.origin + local_pad(ic.footprint(), p.ic_pad, ic.rotation);
+            const footprint::FootprintDef& fp = *comps[p.cap].footprint;
+            if (const auto pose = seat_near(L, fp, p.cap_pad, pin)) {
+                L.occupy(translated(local_extent(fp, pose->second), pose->first));
+                placed[p.cap] = PlacedComponent{comps[p.cap], pose->first, pose->second, std::nullopt};
+            }  // else: nothing free nearby, placed like any other part below
+        }
     }
+    for (const std::size_t i : interior)
+        if (!placed[i]) place_interior(i);
 
     PlacedBoard board;
     board.width_nm  = W;

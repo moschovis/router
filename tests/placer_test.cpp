@@ -7,24 +7,34 @@
 //        manual override, too-small-board errors.
 //        3B: simulated annealing HPWL reduction, post-annealing invariants,
 //        deterministic reproducibility, seed sensitivity, AutoPlacer facade.
+//        6C: decoupling capacitors (detection, balanced pairing, distance
+//        after placement, routing + DRC of the result), connector spreading
+//        over the four edges, degenerate designs.
 //
 // The realistic design is the dual op-amp amplifier used by
 // component_mapper_test (TL072 split into U1A/U1B, four resistors, two
 // capacitors, NPN emitter follower, clamp diode, two supply headers and a
 // generated I/O header), run through the real Phase 1 parser and Phase 2B
 // mapper, under both LabDIY and FabHouse rules.
+#include "asc_builder.hpp"
 #include "footprint/component_mapper.hpp"
 #include "footprint/design_rules.hpp"
 #include "footprint/footprint_db.hpp"
 #include "placer/auto_placer.hpp"
 #include "placer/board_sizer.hpp"
+#include "placer/decoupling.hpp"
 #include "placer/initial_placer.hpp"
 #include "placer/placer_types.hpp"
 #include "placer/sa_optimizer.hpp"
+#include "router/board_bridge.hpp"
+#include "router/drc_checker.hpp"
 #include "spice/asc_parser.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -673,6 +683,133 @@ void test_auto_placer_options() {
     CHECK(r.calculate_hpwl_nm() <= init.calculate_hpwl_nm());
 }
 
+// ---------------------------------------------------------------------------
+// 6C. Decoupling capacitors
+// ---------------------------------------------------------------------------
+/// Three dual op-amps and an LM393 on ±12 V. The capacitors are listed last
+/// and named without any hint of the IC they belong to.
+MappedDesign multi_ic_design() {
+    test_asc::AscBuilder a;
+    a.part("voltage", "V1", "12", {"VCC", "0"}).part("voltage", "V2", "12", {"0", "VEE"});
+    std::string in = "IN";
+    for (int k = 1; k <= 3; ++k) {
+        const std::string n = std::to_string(k);
+        a.part("Opamps\\opamp2", "U" + n, "TL072", {"0", "N" + n, "VCC", "VEE", "O" + n});
+        a.part("res", "R" + n, "10k", {in, "N" + n}).part("res", "R1" + n, "47k", {"N" + n, "O" + n});
+        a.part("cap", "CF" + n, "10p", {"N" + n, "O" + n});  // feedback: not decoupling
+        in = "O" + n;
+    }
+    a.part("Opamps\\opamp2", "U4", "LM393", {in, "TH", "VCC", "0", "OUT"});
+    a.part("res", "R21", "10k", {"VCC", "TH"}).part("res", "R22", "10k", {"TH", "0"}).part("res", "R23", "4k7", {"VCC", "OUT"});
+    for (int k = 1; k <= 4; ++k) a.part("cap", "C" + std::to_string(k), "100n", {"VCC", "0"});
+    for (int k = 5; k <= 7; ++k) a.part("cap", "C" + std::to_string(k), "100n", {"0", "VEE"});
+    a.part("polcap", "C8", "47u", {"VCC", "0"}).part("cap", "C9", "1u", {"VCC", "VEE"});
+    a.part("cap", "C10", "1u", {"IN", "0"});  // input filter: not decoupling
+    return ComponentMapper{}.map(pcb::spice::parse_asc(a.str()));
+}
+
+void test_decoupling() {
+    using pcb::placer::decoupling_distance_nm;
+    using pcb::placer::find_decoupling_pairs;
+    using pcb::placer::is_supply_net_name;
+    using pcb::placer::is_supply_pin_name;
+    for (const char* n : {"VCC", "vdd", "V+", "V-", "VEE", "AVDD", "DVDD", "VSS", "+5V", "-12V", "3V3", "5v", "+15", "VCC_5V"})
+        CHECK(is_supply_net_name(n));
+    for (const char* n : {"0", "GND", "AGND", "COM", "IN", "OUT", "V1", "VO", "VIN", "N001", "15", "", "+", "-", "VREF"})
+        CHECK(!is_supply_net_name(n));
+    CHECK(is_supply_pin_name("V+") && is_supply_pin_name("Vcc") && is_supply_pin_name("-VS"));
+    CHECK(!is_supply_pin_name("IN+") && !is_supply_pin_name("OUT") && !is_supply_pin_name("5V"));
+
+    const MappedDesign d = multi_ic_design();
+    const auto pairs = find_decoupling_pairs(d);
+    CHECK(pairs.size() == 9);  // C1..C9, not CF1..3 and C10
+    std::map<std::string, int> per_ic, per_pin;
+    for (const auto& p : pairs) {
+        const std::string cap = d.components[p.cap].ref, ic = d.components[p.ic].ref;
+        CHECK(cap.find("CF") == std::string::npos && cap != "C10");
+        CHECK(d.components[p.cap].net_of_pad(p.cap_pad) == p.rail && d.components[p.ic].net_of_pad(p.ic_pad) == p.rail);
+        ++per_ic[ic];
+        if (cap >= "C1" && cap <= "C7") ++per_pin[ic + "." + std::to_string(p.ic_pad)];
+    }
+    // The seven 100 nF cover the seven supply pins (U4's V- is on ground).
+    CHECK(per_ic.size() == 4 && per_pin.size() == 7);
+    for (const auto& [pin, n] : per_pin) CHECK(n == 1);
+
+    for (const RulePreset preset : {RulePreset::LabDIY, RulePreset::FabHouse}) {
+        const DesignRules rules = DesignRules::for_preset(preset);
+        const PlacerConfig cfg = PlacerConfig::for_rules(rules);
+        const auto worst_mm = [&](const PlacedBoard& b) {
+            std::int64_t w = 0;
+            for (const auto& p : pairs) w = std::max(w, decoupling_distance_nm(b, p));
+            return static_cast<double>(w) / 1e6;
+        };
+        const PlacedBoard init = InitialPlacer{rules, cfg}.place(d, BoardSizer{cfg}.compute(d, rules));
+        CHECK(find_decoupling_pairs(init) == pairs && !init.has_overlaps());
+        SimulatedAnnealingPlacer sa{init, d, rules, cfg};
+        const PlacedBoard b = sa.optimize();
+        CHECK(!b.has_overlaps() && sa.stats().decoupling_pairs == 9);
+        CHECK(sa.stats().best_cost_nm <= sa.stats().initial_cost_nm);
+        CHECK(sa.stats().best_hpwl_nm == b.calculate_hpwl_nm());
+        CHECK(worst_mm(b) <= 12.7);
+
+        // Without the term the same annealer scatters them: the test above
+        // must not pass by accident.
+        PlacerConfig off = cfg;
+        off.decoupling_weight = 0;
+        SimulatedAnnealingPlacer plain{init, d, rules, off};
+        const double without = worst_mm(plain.optimize());
+        CHECK(plain.stats().decoupling_pairs == 0 && without > worst_mm(b));
+        std::printf("  decoupling, %s: farthest of 9 at %.2f mm initially, %.2f mm annealed (%.2f mm without the term)\n",
+                    preset == RulePreset::LabDIY ? "LabDIY" : "FabHouse", worst_mm(init), worst_mm(b), without);
+
+        const auto routed = pcb::router::BoardBridge::route(b, rules, 2);
+        const auto drc = pcb::router::DrcChecker::verify(b, rules, routed.routed_paths, {}, 2);
+        CHECK(drc.passed());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6C. Connectors on all four edges; degenerate designs
+// ---------------------------------------------------------------------------
+void test_perimeter_balance() {
+    std::array<std::int64_t, 4> load{};
+    const auto edges = pcb::placer::balance_edges({40, 10, 10, 10, 10, 20, 20}, &load);
+    CHECK(edges.size() == 7 && std::ranges::max(load) == 40 && std::ranges::min(load) >= 20);
+    CHECK(pcb::placer::balance_edges({}).empty());
+
+    for (const RulePreset preset : {RulePreset::LabDIY, RulePreset::FabHouse}) {
+        const DesignRules rules = DesignRules::for_preset(preset);
+        const PlacerConfig cfg = PlacerConfig::for_rules(rules);
+        for (const int n : {1, 2, 3, 5, 9, 13}) {
+            const MappedDesign d = synthetic("PinHeader_1x08_P2.54mm", n, true);
+            const BoardSize size = BoardSizer{cfg}.compute(d, rules);
+            // Placeable at the computed size itself, without growing.
+            const PlacedBoard b = InitialPlacer{rules, cfg}.place(d, size);
+            int per_edge[4] = {};
+            for (const PlacedComponent& c : b.components) ++per_edge[static_cast<int>(*c.edge)];
+            const auto [lo, hi] = std::ranges::minmax(per_edge);
+            CHECK(hi - lo <= 1 && !b.has_overlaps());
+        }
+    }
+}
+
+void test_degenerate_designs() {
+    const DesignRules rules = DesignRules::for_preset(RulePreset::FabHouse);
+    const PlacerConfig cfg = PlacerConfig::for_rules(rules);
+    for (const MappedDesign& d : {synthetic("DIP-8", 1), synthetic("PinHeader_1x02_P2.54mm", 3, true), MappedDesign{}}) {
+        const PlacedBoard b = AutoPlacer::place(d, rules, cfg);
+        CHECK(b.components.size() == d.components.size() && !b.has_overlaps());
+        CHECK(b.width_nm >= kMinBoardSideNm && b.height_nm >= kMinBoardSideNm);
+        CHECK(pcb::placer::find_decoupling_pairs(b).empty());
+        const auto routed = pcb::router::BoardBridge::route(b, rules, 2);
+        // Not passed(): the synthetic ICs have no nets, which is reported.
+        const auto drc = pcb::router::DrcChecker::verify(b, rules, routed.routed_paths, {}, 2);
+        CHECK(drc.violations.empty() && drc.unconnected_pins.empty());
+    }
+    const MappedDesign dense = synthetic("DIP-8", 80);
+    CHECK(!InitialPlacer(rules, cfg).place(dense, BoardSizer{cfg}.compute(dense, rules)).has_overlaps());
+}
+
 }  // namespace
 
 int main() {
@@ -686,6 +823,9 @@ int main() {
     test_sa_invariants();
     test_sa_determinism();
     test_auto_placer_options();
+    test_decoupling();
+    test_perimeter_balance();
+    test_degenerate_designs();
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

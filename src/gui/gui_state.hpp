@@ -116,6 +116,9 @@ namespace pcb::gui {
 /// Oldest log lines are dropped beyond this (bounded memory in long sessions).
 inline constexpr std::size_t kMaxLogLines = 2000;
 
+/// Parser / mapper warnings listed per load; the rest is summarised in one line.
+inline constexpr std::size_t kMaxLoggedWarnings = 40;
+
 /// @brief Why the pipeline may not run (PipelineGate::reason).
 enum class PipelineBlock : std::uint8_t {
     None,                   ///< allowed
@@ -252,9 +255,17 @@ struct GuiState {
     ///        DIFFERENT file clears the overrides; reloading the same path
     ///        keeps them (the user edited the schematic, not the review).
     /// @return true on success. On failure the previous schematic is
-    ///         unloaded, last_error_message is set, and false is returned.
+    ///         unloaded together with its board, last_error_message is set,
+    ///         one "ERROR: Cannot load ..." line is logged, and false is
+    ///         returned. A folder, a missing file and a file without any
+    ///         component (empty, blank sheet, other format) are failures.
+    ///         Surrounding blanks and double quotes of `path` are ignored.
     ///         Never throws. O(file size + components · pins).
     bool load_schematic(const std::string& path);
+
+    /// @brief Forgets the last run (board, copper, DRC, deadlock, outputs) and
+    ///        bumps result_generation. The schematic and the review are kept.
+    void reset_results();
 
     /// @brief Assigns footprint `footprint_id` to part `ref`: sets
     ///        overrides[ref].footprint_id (which also confirms the part) and
@@ -264,8 +275,29 @@ struct GuiState {
     bool assign_footprint(std::string_view ref, std::string_view footprint_id);
 
     /// @brief Confirms the mapper's suggestion for `ref` (an empty override).
-    /// @return false as assign_footprint(), or if the part has no suggestion.
+    ///        `ref` may view into mapped_design (which this call replaces).
+    /// @return false as assign_footprint(), or if the part has no suggestion
+    ///         (logged: a footprint must be chosen from the list first).
     bool confirm_component(std::string_view ref);
+
+    /// @brief Confirms every part can_confirm() accepts, with a single re-map.
+    ///        Parts without a suggestion stay NeedsReview.
+    /// @return Number of parts that left the NeedsReview state.
+    ///         O(components · pins).
+    std::size_t confirm_all_suggested();
+
+    /// @return true if the part carries a footprint that exists in the
+    ///         library, i.e. there is something to confirm. O(1).
+    [[nodiscard]] static bool has_valid_suggestion(const footprint::MappedComponent& m) noexcept;
+
+    /// @return true if "Confirm" would do something for this part: it needs
+    ///         review, has a valid suggestion, and is not already overridden
+    ///         (an overridden part that still needs review has a pin problem,
+    ///         which confirming again cannot solve). O(log overrides).
+    [[nodiscard]] bool can_confirm(const footprint::MappedComponent& m) const;
+
+    /// @return Number of parts confirm_all_suggested() would act on. O(n).
+    [[nodiscard]] std::size_t confirmable_count() const;
 
     /// @brief Drops the override of `ref` (the part may become NeedsReview again).
     /// @return true if an override was removed.
@@ -316,6 +348,14 @@ struct GuiState {
     /// @return run.success, or false (with last_error_message) if the gate
     ///         is closed. Never throws.
     bool run_pipeline();
+
+    /// @brief Logs the mapper's warnings for one part (empty `ref`: for all),
+    ///        at most kMaxLoggedWarnings lines. O(warnings).
+    void log_map_warnings(std::string_view ref);
+
+    /// @brief Logs why `ref` is still NeedsReview after an action on it, e.g.
+    ///        a pin without a pad. Nothing if the part is confirmed. O(n).
+    void log_if_still_locked(std::string_view ref);
 
     /// @brief Appends "[HH:MM:SS] message" to log_messages (bounded by
     ///        kMaxLogLines). O(1) amortised.

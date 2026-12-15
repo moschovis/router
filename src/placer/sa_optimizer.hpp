@@ -13,7 +13,16 @@
 //   of local minima before it "freezes" into a good one.
 //
 // Algorithm
-//   Cost: total Half-Perimeter Wire Length (PlacedBoard::calculate_hpwl_nm).
+//   Cost: total Half-Perimeter Wire Length (PlacedBoard::calculate_hpwl_nm)
+//   plus, for every decoupling capacitor paired with an IC (decoupling.hpp),
+//       w · d + 4w · max(0, d − d0)
+//   with d the Manhattan distance from its rail pad to the IC supply pin,
+//   w = PlacerConfig::decoupling_weight and d0 = decoupling_target_nm
+//   (12.7 mm). The first part keeps pulling at any distance; the second makes
+//   leaving the target radius dearer than any wire length it could save. The
+//   term only ranks legal layouts: legality is the hard filter below, so a
+//   capacitor never blocks a routing channel to get closer. Designs without
+//   such a pair are optimised for pure HPWL, exactly as before Phase 6C.
 //   Moves (picked at random, weights 45 / 15 / 20 / 20 %):
 //     a) translate an interior part by ±1..3 grid steps along x or y;
 //     b) rotate an interior part Deg0 <-> Deg90 about its (grid-snapped)
@@ -21,6 +30,10 @@
 //     c) swap the (grid-snapped) extent centres of two interior parts;
 //     d) slide a perimeter connector ±1 grid step ALONG its edge (its
 //        distance to the outline, edge and rotation never change).
+//   With decoupling pairs, one move in five is instead one of
+//     e) translate an IC together with its capacitors (alone, the IC would be
+//        chained to its place by the proximity term);
+//     f) re-seat one capacitor at a random pose around its supply pin.
 //   Every move is a multiple of 2.54 mm, so the grid invariant holds forever.
 //   Hard feasibility filter: a candidate is checked BEFORE Metropolis —
 //   inside the edge clearance, ≥ one routing channel from every other part,
@@ -30,8 +43,8 @@
 //   Metropolis: ΔC ≤ 0 accepted; ΔC > 0 accepted with probability e^(−ΔC/T).
 //   Schedule: T0 (given, or σ of HPWL over a random legal walk), T ← α·T per
 //   level, steps_per_component · N feasible moves per level, stop at T_min.
-//   The best layout ever seen is kept and returned, so the result is never
-//   worse than the input.
+//   The best layout ever seen is kept and returned, so the cost of the
+//   result is never above that of the input (for pure HPWL: its wire length).
 //
 // Complexity
 //   Per move: legality O(n) (n parts) + incremental HPWL over only the nets
@@ -59,6 +72,7 @@
 #include "footprint/design_rules.hpp"
 #include "placer/placer_types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace pcb::placer {
@@ -73,7 +87,10 @@ struct AnnealingStats {
     std::uint64_t accepted            = 0;  ///< accepted by Metropolis (incl. downhill)
     std::uint64_t uphill_accepted     = 0;  ///< accepted with ΔC > 0
     std::int64_t  initial_hpwl_nm     = 0;
-    std::int64_t  best_hpwl_nm        = 0;
+    std::int64_t  best_hpwl_nm        = 0;  ///< HPWL of the returned layout
+    std::int64_t  initial_cost_nm     = 0;  ///< HPWL + decoupling term of the input
+    std::int64_t  best_cost_nm        = 0;  ///< HPWL + decoupling term of the result
+    std::size_t   decoupling_pairs    = 0;  ///< capacitors tied to an IC supply pin
 };
 
 /// @brief Simulated annealing over a legal PlacedBoard.
@@ -89,7 +106,7 @@ public:
                              footprint::DesignRules rules, PlacerConfig config);
 
     /// @brief Runs the full schedule.
-    /// @return The lowest-HPWL legal layout seen (never worse than the input).
+    /// @return The lowest-cost legal layout seen (never worse than the input).
     ///         Deterministic for equal inputs and seed.
     [[nodiscard]] PlacedBoard optimize();
 

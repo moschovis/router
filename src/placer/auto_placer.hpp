@@ -35,7 +35,7 @@ namespace pcb::placer {
 class AutoPlacer {
 public:
     /// Automatic-size retries when the initial placement does not fit.
-    static constexpr int kMaxGrowSteps = 8;
+    static constexpr int kMaxGrowSteps = 40;
 
     /// @brief Places a mapped design end to end.
     /// @param design Mapped parts; all must have resolved footprints.

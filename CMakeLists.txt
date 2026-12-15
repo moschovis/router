@@ -115,6 +115,7 @@ add_library(router_core
   # LTspice .asc -> logical netlist (Phase 1 of the LTspice-to-PCB pipeline).
   src/spice/asc_lexer.cpp
   src/spice/asc_parser.cpp
+  src/spice/part_names.cpp
   # THT footprint library + Lab/Fab manufacturing rules (Phase 2A).
   src/footprint/design_rules.cpp
   src/footprint/footprint_db.cpp
@@ -122,6 +123,7 @@ add_library(router_core
   # Auto-placer: sizing, legal initial placement (3A), annealing + facade (3B).
   src/placer/placer_types.cpp
   src/placer/board_sizer.cpp
+  src/placer/decoupling.cpp
   src/placer/initial_placer.cpp
   src/placer/sa_optimizer.cpp
   src/placer/auto_placer.cpp
@@ -240,6 +242,7 @@ if(PCB_BUILD_TESTS)
   pcb_add_test(drc_checker_test    tests/drc_checker_test.cpp        router_core  LABELS integration)
   pcb_add_test(smd_opamp_test      tests/smd_opamp_test.cpp          router_core  LABELS integration)
   pcb_add_test(gui_logic_test      tests/gui_logic_test.cpp          gui_core     LABELS integration)
+  pcb_add_test(student_circuits_test tests/student_circuits_test.cpp gui_core     LABELS integration)
   pcb_add_test(e2e_test            tests/e2e_test.cpp                pipeline_core LABELS integration)
 
   # Real-world benchmark: τρέχει το πραγματικό CLI στο sample board και κάνει

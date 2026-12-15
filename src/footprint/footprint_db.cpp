@@ -130,7 +130,14 @@ constexpr Coord P = kGridPitch;  // 2.54 mm
     v.push_back(inline3("TO-220_Vertical_P2.54mm", "Package_TO_SOT_THT:TO-220-3_Vertical", mm(1.10), mm(1.90),
                         box_mm(-2.46, -1.25, 7.54, 3.15)));
 
-    for (const int n : {8, 14, 16}) v.push_back(make_dip(n));
+    // Trimmer (Bourns 3296W style) and HC-49 crystal. The crystal's 4.88 mm
+    // lead pitch is drilled at 5.08 mm, like the radial capacitors above.
+    v.push_back(inline3("Potentiometer_Trimmer_P2.54mm", "JuniorCircuits:Potentiometer_Trimmer_3296W_P2.54mm", d08, p16,
+                        box_mm(-2.23, -2.42, 7.31, 2.42)));
+    v.push_back(two_pin("Crystal_HC49_P5.08mm", "JuniorCircuits:Crystal_HC49-U_Vertical_P5.08mm", 2 * P, d08, p16,
+                        box_mm(-3.00, -2.35, 8.08, 2.35)));
+
+    for (const int n : {4, 6, 8, 14, 16, 18, 20, 24, 28}) v.push_back(make_dip(n));
     for (const int n : {8, 14}) v.push_back(make_soic(n));
     for (int n = 1; n <= kMaxPinHeaderPins; ++n) v.push_back(make_pin_header_1xN(n));
     v.push_back(screw_terminal(2));

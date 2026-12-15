@@ -44,6 +44,25 @@
 //   Drawn with an op-amp symbol they have no RG and REF pins; the mapper then
 //   warns that the gain is fixed at its minimum and that REF floats.
 //
+// Parts recognised by number (Phase 6C, spice/part_names.hpp)
+//   Their pins are bound by role name (several spellings each):
+//     555 timers (DIP-8), PC817 (DIP-4) and 4N25 (DIP-6) optocouplers,
+//     78xx / 79xx / LM317-type regulators (TO-220; 78Lxx / 79Lxx TO-92),
+//     LM311 (DIP-8), LM393 (dual op-amp pinout), LM339 (its own quad pinout).
+//   Any other IC is bound by pad number: numeric pin names, else the .asy
+//   SpiceOrder values, else the pin position, on the smallest DIP that fits.
+//
+// Transistors
+//   Bound by lead name for the package: TO-92 E-B-C / S-G-D (C-B-E for the
+//   BC3xx / BC5xx types), TO-220 B-C-E / G-D-S; choosing the other package in
+//   the review re-derives the order. The bulk pin of nmos4 / pmos4 has no
+//   lead on a discrete part and is left out (with a note if it was wired to
+//   anything but the source).
+//
+// Multi-unit ICs drawn in part
+//   Units share the supply pads. If only one unit has its supply pins wired,
+//   the other units' open pins do not count as a conflict.
+//
 // Zero-pin IC guard (Phase 6B)
 //   An IC ("U"/"X" designator or IC category) whose symbol geometry is
 //   unknown (no .asy found, e.g. INA128) has 0 pins, so the netlist holds no

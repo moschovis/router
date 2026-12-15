@@ -153,9 +153,19 @@ enum class PortDirection : std::uint8_t { Input, Output, BiDirectional };
 /// Canonical SPICE ground net name.
 inline constexpr std::string_view kGroundNetName = "0";
 
-/// @brief "0" and "GND" (any case) are the ground net.
+/// @brief "0", "GND", "AGND", "DGND" and "COM" (any case) are the ground net.
+///        LTspice simulates AGND / DGND / COM as nets of their own; on a small
+///        student board they are one copper pour, so they are merged (the
+///        parser reports it).
 [[nodiscard]] constexpr bool is_ground_name(std::string_view name) noexcept {
-    return name == "0" || iequals(name, "GND");
+    return name == "0" || iequals(name, "GND") || iequals(name, "AGND") || iequals(name, "DGND") ||
+           iequals(name, "COM");
+}
+
+/// @brief "NC" and "N/C" (any case) mark a pin as intentionally unconnected.
+///        They are not net names: two NC labels must never join two pins.
+[[nodiscard]] constexpr bool is_no_connect_name(std::string_view name) noexcept {
+    return iequals(name, "NC") || iequals(name, "N/C");
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +197,7 @@ struct PinRef {
 /// @brief One terminal of a schematic component.
 struct SpicePin {
     std::uint32_t index = 0;     ///< 1-based position in SpiceComponent::pins (SPICE order)
+    std::uint32_t spice_order = 0;  ///< the .asy SpiceOrder value (may have gaps); 0 if unknown
     std::string   name;          ///< pin name, e.g. "A", "In+", "C"
     std::string   unit;          ///< unit letter for consolidated multi-unit ICs ("A", "B"), else empty
     SchPoint      local_offset;  ///< offset in the symbol's own (untransformed) frame
@@ -222,7 +233,7 @@ struct SpiceComponent {
 struct LogicalNet {
     NetId               id;
     std::string         name;
-    bool                is_ground      = false;  ///< "0" / "GND"
+    bool                is_ground      = false;  ///< see is_ground_name()
     bool                is_external_io = false;  ///< connected to an IOPIN
     bool                is_labeled     = false;  ///< named by a FLAG (not auto-generated)
     std::vector<PinRef> pins;                    ///< sorted

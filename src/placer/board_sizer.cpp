@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <utility>
 
 namespace pcb::placer {
@@ -24,6 +25,29 @@ namespace {
 }
 
 }  // namespace
+
+std::int64_t edge_length_needed(const footprint::FootprintDef& fp, const footprint::DesignRules& rules) {
+    // Anchored parts lie with their pad row along the edge, so their longest
+    // side consumes edge length; snapping each one to the 2.54 mm grid can
+    // waste up to one grid step more.
+    const Rect<std::int64_t> e = fp.extent();
+    return std::max(e.width(), e.height()) + min_component_gap_nm(rules) + kPlacementPitch;
+}
+
+std::vector<BoardEdge> balance_edges(const std::vector<std::int64_t>& lengths, std::array<std::int64_t, 4>* load) {
+    std::vector<std::size_t> order(lengths.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) { return lengths[a] > lengths[b]; });
+    std::array<std::int64_t, 4> used{};
+    std::vector<BoardEdge> edge(lengths.size(), BoardEdge::West);
+    for (const std::size_t i : order) {
+        const auto least = static_cast<std::size_t>(std::ranges::min_element(used) - used.begin());  // first on ties
+        used[least] += lengths[i];
+        edge[i] = static_cast<BoardEdge>(least);
+    }
+    if (load != nullptr) *load = used;
+    return edge;
+}
 
 BoardSizer::BoardSizer(PlacerConfig config) : config_{std::move(config)} {}
 
@@ -57,7 +81,8 @@ BoardSize BoardSizer::suggest(const footprint::MappedDesign& design, const footp
     const std::int64_t corner = config_.enable_mounting_holes ? edge + kMountingKeepoutDiameterNm : edge;
 
     Wide         area          = 0;  // courtyard area incl. one channel, nm²
-    std::int64_t perimeter_len = 0;  // edge length needed by anchored parts
+    std::int64_t connector_depth = 0;  // how far the deepest connector reaches into the board
+    std::vector<std::int64_t> connectors;  // edge length needed by each anchored part
     std::int64_t need_interior = 0;  // longest interior part (+ edges)
     std::int64_t need_anchored = 0;  // longest anchored part (+ corners)
 
@@ -68,11 +93,8 @@ BoardSize BoardSizer::suggest(const footprint::MappedDesign& design, const footp
         area += Wide{e.width() + gap} * (e.height() + gap);
         const std::int64_t longest = std::max(e.width(), e.height());
         if (m.is_perimeter_anchored) {
-            // Anchored parts lie with their pad row along the edge, so their
-            // longest side consumes edge length.
-            // + one pitch: snapping each connector to the 2.54 mm grid can
-            // waste up to one grid step of edge length.
-            perimeter_len += longest + gap + kPlacementPitch;
+            connectors.push_back(edge_length_needed(*m.footprint, rules));
+            connector_depth = std::max(connector_depth, std::min(e.width(), e.height()));
             need_anchored = std::max(need_anchored, longest + 2 * corner);
         } else {
             need_interior = std::max(need_interior, longest + 2 * edge);
@@ -81,8 +103,17 @@ BoardSize BoardSizer::suggest(const footprint::MappedDesign& design, const footp
 
     const Wide expanded = area * area_multiplier_tenths(rules.preset) / 10;
 
-    // All four edges share the connectors; each loses `corner` at both ends.
-    const std::int64_t need_perimeter = perimeter_len == 0 ? 0 : ceil_div(perimeter_len, 4) + 2 * corner;
+    // The fullest edge must hold its connectors between the two corners. A
+    // corner is lost to the M3 keepout or to a connector of the adjacent edge
+    // (its depth, snapped by up to one grid step, plus a channel).
+    std::int64_t need_perimeter = 0;
+    if (!connectors.empty()) {
+        std::array<std::int64_t, 4> load{};
+        (void)balance_edges(connectors, &load);
+        const std::int64_t reserve =
+            connectors.size() < 2 ? corner : std::max(corner, edge + connector_depth + kPlacementPitch + gap);
+        need_perimeter = std::ranges::max(load) + 2 * reserve;
+    }
 
     const std::int64_t side = std::max({kMinBoardSideNm, isqrt_ceil(expanded), need_perimeter, need_interior,
                                         need_anchored});

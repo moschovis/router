@@ -6,9 +6,12 @@
 //        (see sa_optimizer.hpp for the algorithm and its invariants).
 #include "placer/sa_optimizer.hpp"
 
+#include "placer/decoupling.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <random>
@@ -110,13 +113,28 @@ public:
                 if (std::ranges::find(cn, it->second) == cn.end()) cn.push_back(it->second);
             }
         }
-        net_hpwl_.resize(nets_.size());
-        net_stamp_.assign(nets_.size(), 0);
+        if (cfg.decoupling_weight > 0) pairs_ = find_decoupling_pairs(b);
+        // Cost terms: 0 .. nets−1 are nets, the rest decoupling pairs. One
+        // index space lets the incremental update treat both alike.
+        for (std::uint32_t k = 0; k < pairs_.size(); ++k) {
+            const DecouplingPair& p = pairs_[k];
+            const auto pad_index = [&](std::size_t comp, std::uint32_t pin) {
+                const auto& pads = b.components[comp].footprint().pads;
+                return static_cast<std::uint32_t>(std::ranges::find(pads, pin, &footprint::PadDef::pin) - pads.begin());
+            };
+            pair_pins_.push_back({NetPin{static_cast<std::uint32_t>(p.cap), pad_index(p.cap, p.cap_pad)},
+                                  NetPin{static_cast<std::uint32_t>(p.ic), pad_index(p.ic, p.ic_pad)}});
+            const auto term = static_cast<std::uint32_t>(nets_.size()) + k;
+            comp_nets_[p.cap].push_back(term);
+            comp_nets_[p.ic].push_back(term);
+        }
+        const std::size_t terms = nets_.size() + pairs_.size();
+        term_cost_.resize(terms);
+        net_stamp_.assign(terms, 0);
+        moving_.assign(n, 0);
         cost_ = 0;
-        for (std::uint32_t k = 0; k < nets_.size(); ++k) cost_ += (net_hpwl_[k] = net_cost(k));
+        for (std::uint32_t k = 0; k < terms; ++k) cost_ += (term_cost_[k] = cost_of_term(k));
     }
-
-    [[nodiscard]] std::int64_t cost() const noexcept { return cost_; }
 
     /// @brief The full layout is legal under the optimiser's rules.
     [[nodiscard]] bool all_legal() const {
@@ -130,13 +148,12 @@ public:
 
     /// @brief Runs the schedule; fills `st`; returns the best poses.
     std::vector<Pose> run(AnnealingStats& st) {
-        st.initial_hpwl_nm = cost_;
+        st.initial_hpwl_nm = st.best_hpwl_nm = hpwl();
+        st.initial_cost_nm = st.best_cost_nm = cost_;
+        st.decoupling_pairs = pairs_.size();
         best_ = pose_;
         best_cost_ = cost_;
-        if (interior_.empty() && anchored_.empty()) {
-            st.best_hpwl_nm = cost_;
-            return best_;
-        }
+        if (interior_.empty() && anchored_.empty()) return best_;  // nothing to move
 
         const double t0 = cfg_.initial_temperature > 0 ? cfg_.initial_temperature : calibrate();
         const double tmin = cfg_.min_temperature > 0 ? cfg_.min_temperature : t0 / 1000.0;
@@ -172,25 +189,37 @@ public:
                 if (cost_ < best_cost_) {  // best-so-far snapshot, O(n) on improvement only
                     best_cost_ = cost_;
                     best_ = pose_;
+                    st.best_hpwl_nm = hpwl();
                 }
             }
             ++st.temperature_levels;
             t *= cfg_.cooling_rate;
         }
         st.final_temperature = t;
-        st.best_hpwl_nm = best_cost_;
+        st.best_cost_nm = best_cost_;
         return best_;
     }
 
 private:
-    /// @brief One proposed change: one or two parts with their new poses.
+    /// Parts one move may touch: an IC and up to 11 capacitors.
+    static constexpr std::size_t kMaxMoved = 12;
+
+    /// @brief One proposed change: the moved parts with their new poses. Fixed
+    ///        arrays, because a run evaluates ~10⁶ of these.
     struct Move {
-        int                          count = 0;
-        std::array<std::uint32_t, 2> comp{};
-        std::array<Pose, 2>          to{};
-        std::array<Pose, 2>          from{};
-        std::array<Box, 2>           box_from{};
+        std::size_t                          count = 0;
+        std::array<std::uint32_t, kMaxMoved> comp{};
+        std::array<Pose, kMaxMoved>          to{};
+        std::array<Pose, kMaxMoved>          from{};
+        std::array<Box, kMaxMoved>           box_from{};
     };
+
+    /// @return Σ HPWL of the nets (without the decoupling terms). O(nets).
+    [[nodiscard]] std::int64_t hpwl() const {
+        std::int64_t sum = 0;
+        for (std::size_t k = 0; k < nets_.size(); ++k) sum += term_cost_[k];
+        return sum;
+    }
 
     [[nodiscard]] Box abs_box(std::uint32_t i, const Pose& p) const {
         return translated(geom_[i].extent[rot_index(p.rot)], p.origin);
@@ -211,6 +240,7 @@ private:
 
     /// @brief Draws a random move. @return false if the drawn kind is impossible.
     bool propose(Move& m) {
+        if (!pairs_.empty() && rng_.below(5) == 0) return propose_decoupling(m);
         enum class Kind { Translate, Rotate, Swap, Slide };
         const std::uint32_t r = rng_.below(100);
         const std::size_t ni = interior_.size();
@@ -267,6 +297,39 @@ private:
         return single(m, i, p);
     }
 
+    /// @brief Moves (e) and (f): an IC with its capacitors, or one capacitor
+    ///        around its supply pin. Only called when a pair exists.
+    bool propose_decoupling(Move& m) {
+        const auto k = rng_.below(static_cast<std::uint32_t>(pairs_.size()));
+        const DecouplingPair& p = pairs_[k];
+        if (rng_.below(2) == 0) {
+            const auto steps = static_cast<std::int64_t>(
+                1 + rng_.below(static_cast<std::uint32_t>(std::max(1, cfg_.max_translate_grid_steps))));
+            const std::int64_t d = (rng_.below(2) == 0 ? -steps : steps) * P;
+            const Pt shift = rng_.below(2) == 0 ? Pt{d, 0} : Pt{0, d};
+            const auto add = [&](std::size_t i) {
+                m.comp[m.count] = static_cast<std::uint32_t>(i);
+                m.to[m.count] = {pose_[i].origin + shift, pose_[i].rot};
+                ++m.count;
+            };
+            add(p.ic);
+            for (const DecouplingPair& q : pairs_)
+                if (q.ic == p.ic && m.count < kMaxMoved) add(q.cap);
+            return true;
+        }
+        const auto [cap, pin] = pair_pins_[k];
+        const std::int64_t reach = std::max<std::int64_t>(1, cfg_.decoupling_target_nm / P);
+        const auto offset = [&] {
+            return (static_cast<std::int64_t>(rng_.below(static_cast<std::uint32_t>(2 * reach + 1))) - reach) * P;
+        };
+        Pose to;
+        to.rot = rng_.below(2) == 0 ? Rotation90::Deg0 : Rotation90::Deg90;
+        const Pt target = pad_position(pin), local = geom_[cap.comp].pads[rot_index(to.rot)][cap.pad];
+        const std::int64_t dx = offset(), dy = offset();  // two statements' order is fixed; arguments' is not
+        to.origin = {snap_nearest(target.x - local.x) + dx, snap_nearest(target.y - local.y) + dy};
+        return single(m, cap.comp, to);
+    }
+
     static bool single(Move& m, std::uint32_t i, const Pose& p) {
         m.count = 1;
         m.comp[0] = i;
@@ -275,19 +338,42 @@ private:
     }
 
     /// @brief Hard filter: the layout after the move would be legal. O(n + k).
-    [[nodiscard]] bool feasible_move(const Move& m) const {
-        std::array<Box, 2> nb{};
-        for (int s = 0; s < m.count; ++s) {
+    [[nodiscard]] bool feasible_move(const Move& m) {
+        std::array<Box, kMaxMoved> nb{};
+        for (std::size_t s = 0; s < m.count; ++s) {
             nb[s] = abs_box(m.comp[s], m.to[s]);
             if (!inside_and_clear(nb[s])) return false;
+            for (std::size_t t = 0; t < s; ++t)
+                if (too_close(nb[s], nb[t])) return false;
         }
-        if (m.count == 2 && too_close(nb[0], nb[1])) return false;
-        for (std::uint32_t j = 0; j < box_.size(); ++j) {
-            if (j == m.comp[0] || (m.count == 2 && j == m.comp[1])) continue;
-            for (int s = 0; s < m.count; ++s)
-                if (too_close(nb[s], box_[j])) return false;
+        for (std::size_t s = 0; s < m.count; ++s) moving_[m.comp[s]] = 1;
+        bool ok = true;
+        for (std::uint32_t j = 0; ok && j < box_.size(); ++j) {
+            if (moving_[j] != 0) continue;  // its old box is about to disappear
+            for (std::size_t s = 0; ok && s < m.count; ++s) ok = !too_close(nb[s], box_[j]);
         }
-        return true;
+        for (std::size_t s = 0; s < m.count; ++s) moving_[m.comp[s]] = 0;
+        return ok;
+    }
+
+    /// @return Absolute position of a pad in the current layout. O(1).
+    [[nodiscard]] Pt pad_position(const NetPin& p) const {
+        const Pose& ps = pose_[p.comp];
+        return ps.origin + geom_[p.comp].pads[rot_index(ps.rot)][p.pad];
+    }
+
+    /// @brief Cost of term k: HPWL of a net, or the proximity cost of a pair.
+    [[nodiscard]] std::int64_t cost_of_term(std::uint32_t k) const {
+        return k < nets_.size() ? net_cost(k) : pair_cost(k - static_cast<std::uint32_t>(nets_.size()));
+    }
+
+    /// @brief w·d + 4w·max(0, d − d0), see the header. Rounded to whole nm, so
+    ///        that apply() / revert() stay exact integer bookkeeping. O(1).
+    [[nodiscard]] std::int64_t pair_cost(std::uint32_t k) const {
+        const Pt a = pad_position(pair_pins_[k][0]), b = pad_position(pair_pins_[k][1]);
+        const std::int64_t d = std::abs(a.x - b.x) + std::abs(a.y - b.y);
+        const std::int64_t beyond = std::max<std::int64_t>(0, d - cfg_.decoupling_target_nm);
+        return std::llround(cfg_.decoupling_weight * static_cast<double>(d + 4 * beyond));
     }
 
     /// @brief HPWL of one net from the current poses. O(pins of the net).
@@ -297,21 +383,20 @@ private:
         constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
         std::int64_t x0 = kMax, y0 = kMax, x1 = -kMax, y1 = -kMax;
         for (const NetPin& p : pins) {
-            const Pose& ps = pose_[p.comp];
-            const Pt q = ps.origin + geom_[p.comp].pads[rot_index(ps.rot)][p.pad];
+            const Pt q = pad_position(p);
             x0 = std::min(x0, q.x); y0 = std::min(y0, q.y);
             x1 = std::max(x1, q.x); y1 = std::max(y1, q.y);
         }
         return (x1 - x0) + (y1 - y0);
     }
 
-    /// @brief Applies the move and updates only the nets it touches.
-    ///        Distinct nets are collected with a stamp (no clearing, O(1) dedupe).
-    /// @return ΔHPWL in nm.
+    /// @brief Applies the move and updates only the cost terms it touches.
+    ///        Distinct terms are collected with a stamp (no clearing, O(1) dedupe).
+    /// @return Δcost in nm.
     std::int64_t apply(Move& m) {
         ++stamp_;
         touched_.clear();
-        for (int s = 0; s < m.count; ++s) {
+        for (std::size_t s = 0; s < m.count; ++s) {
             const std::uint32_t i = m.comp[s];
             m.from[s] = pose_[i];
             m.box_from[s] = box_[i];
@@ -326,10 +411,10 @@ private:
         std::int64_t delta = 0;
         old_cost_.clear();
         for (const std::uint32_t k : touched_) {
-            old_cost_.push_back(net_hpwl_[k]);
-            const std::int64_t c = net_cost(k);
-            delta += c - net_hpwl_[k];
-            net_hpwl_[k] = c;
+            old_cost_.push_back(term_cost_[k]);
+            const std::int64_t c = cost_of_term(k);
+            delta += c - term_cost_[k];
+            term_cost_[k] = c;
         }
         cost_ += delta;
         last_delta_ = delta;
@@ -338,15 +423,15 @@ private:
 
     /// @brief Undoes the last apply() exactly (poses, boxes and net costs).
     void revert(const Move& m) {
-        for (int s = 0; s < m.count; ++s) {
+        for (std::size_t s = 0; s < m.count; ++s) {
             pose_[m.comp[s]] = m.from[s];
             box_[m.comp[s]] = m.box_from[s];
         }
-        for (std::size_t t = 0; t < touched_.size(); ++t) net_hpwl_[touched_[t]] = old_cost_[t];
+        for (std::size_t t = 0; t < touched_.size(); ++t) term_cost_[touched_[t]] = old_cost_[t];
         cost_ -= last_delta_;
     }
 
-    /// @brief T0 = standard deviation of HPWL along a random walk of legal
+    /// @brief T0 = standard deviation of the cost along a random walk of legal
     ///        moves (all accepted), then the initial state is restored. A
     ///        temperature of one σ accepts typical uphill moves with ≈ 37–60 %
     ///        probability: "hot" enough to explore. Consumes RNG output, which
@@ -354,7 +439,7 @@ private:
     double calibrate() {
         const std::vector<Pose> saved_pose = pose_;
         const std::vector<Box> saved_box = box_;
-        const std::vector<std::int64_t> saved_net = net_hpwl_;
+        const std::vector<std::int64_t> saved_net = term_cost_;
         const std::int64_t saved_cost = cost_;
 
         const std::size_t samples = 20 * pose_.size();
@@ -371,7 +456,7 @@ private:
         }
         pose_ = saved_pose;
         box_ = saved_box;
-        net_hpwl_ = saved_net;
+        term_cost_ = saved_net;
         cost_ = saved_cost;
 
         if (got < 2) return static_cast<double>(P);
@@ -390,8 +475,11 @@ private:
     std::vector<Box>                box_;
     std::vector<std::uint32_t>      interior_, anchored_;
     std::vector<std::vector<NetPin>> nets_;
-    std::vector<std::vector<std::uint32_t>> comp_nets_;
-    std::vector<std::int64_t>       net_hpwl_, old_cost_;
+    std::vector<DecouplingPair>     pairs_;
+    std::vector<std::array<NetPin, 2>> pair_pins_;           ///< {capacitor pad, IC pad}, parallel to pairs_
+    std::vector<std::vector<std::uint32_t>> comp_nets_;      ///< cost terms touching each part
+    std::vector<std::int64_t>       term_cost_, old_cost_;   ///< nets first, then pairs
+    std::vector<char>               moving_;                 ///< scratch of feasible_move(), all 0 between calls
     std::vector<std::uint32_t>      net_stamp_, touched_;
     std::uint32_t                   stamp_ = 0;
     std::int64_t                    cost_ = 0, best_cost_ = 0, last_delta_ = 0;
