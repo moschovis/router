@@ -1,5 +1,15 @@
-// Compile + smoke check για τα headers του board model.
-// g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I src tests/model_compile_check.cpp
+// @file model_compile_check.cpp
+// @brief Compile-time + smoke test for the board model headers (types.hpp,
+//        board.hpp). Registered with CTest as `model_compile_check`.
+//
+// Most checks are static_asserts: they pin down the strong-ID rules (no
+// implicit conversions), integer geometry (nm units, floor/ceil division for
+// negative coordinates, int64 squared distances) and the range concepts that
+// the router relies on. main() then builds a tiny two-layer board to exercise
+// add_*/assign/find_* at run time. Returns 0 on success.
+//
+// Standalone build:
+//   g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I src src/model/model_compile_check.cpp
 #include "model/board.hpp"
 #include "model/types.hpp"
 
@@ -10,14 +20,14 @@
 
 using namespace pcb;
 
-// Strong IDs: δεν μετατρέπονται μεταξύ τους ούτε από ακέραιο σιωπηρά.
+// Strong IDs: no implicit conversion between them or from integers.
 static_assert(!std::is_convertible_v<NetId, PadId>);
 static_assert(!std::is_convertible_v<std::uint32_t, NetId>);
 static_assert(!NetId{}.valid());
 static_assert(NetId{3} < NetId{4});
 static_assert(sizeof(LayerId) == 1 && sizeof(NetId) == 4);
 
-// Γεωμετρία constexpr
+// constexpr geometry
 static_assert(mm(0.25) == 250'000);
 static_assert(Box::centered({0, 0}, mm(1), mm(2)).width() == mm(1));
 static_assert(Box::from_corners({5, 5}, {0, 0}).contains({1, 4}));

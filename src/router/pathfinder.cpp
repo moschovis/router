@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file pathfinder.cpp
+// @brief Negotiated-congestion loop and per-net tree growth (see pathfinder.hpp).
 #include "router/pathfinder.hpp"
 
 #include <algorithm>
@@ -23,7 +26,10 @@ PathFinder::PathFinder(const Board& board, grid::RoutingGrid& rg, PathFinderOpti
 }
 
 // ---------------------------------------------------------------------------
-// Δρομολόγηση ενός net: δέντρο που μεγαλώνει με multi-source A*
+// Routing one net: a tree grown by multi-source A*.
+// Sources = every cell already in the tree, targets = cells of unconnected
+// pins; each search attaches the cheapest-to-reach pin (Prim-like Steiner
+// approximation).
 // ---------------------------------------------------------------------------
 
 bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
@@ -73,6 +79,9 @@ bool PathFinder::route_net(const NetTask& task, NetRoute& out) {
 
 // ---------------------------------------------------------------------------
 // Negotiated congestion loop
+// Present cost: p_fac grows geometrically per iteration (present_growth), so
+// sharing becomes ever less acceptable. History cost: permanent, compounding
+// penalty on cells that remain contested. Only conflicting nets are ripped up.
 // ---------------------------------------------------------------------------
 
 RouteResult PathFinder::run() {
@@ -119,6 +128,7 @@ RouteResult PathFinder::run() {
     // Iteration 1: όλα τα nets.
     for (std::size_t i = 0; i < tasks.size(); ++i)
         if (route_net(tasks[i], res.routes[i])) occ_.add(res.routes[i], +1);
+        else if (opt_.stop_if_unroutable) break;
     it.rerouted = tasks.size();
     res.iterations = 1;
 
@@ -132,7 +142,9 @@ RouteResult PathFinder::run() {
         it.expanded = expanded_;
         it.ms = std::chrono::duration<double, std::milli>(Clock::now() - t_iter).count();
         res.trace.push_back(it);
-        if (res.conflicts == 0 || res.iterations >= opt_.max_iterations) break;
+        const bool hopeless = opt_.stop_if_unroutable &&
+                              std::ranges::any_of(res.routes, [](const NetRoute& r) { return !r.routed; });
+        if (res.conflicts == 0 || hopeless || res.iterations >= opt_.max_iterations) break;
         t_iter = Clock::now();
         it = IterationStats{};
         expanded_ = 0;
@@ -150,11 +162,12 @@ RouteResult PathFinder::run() {
         astar_.set_congestion(occ_.track_halo(), occ_.via_halo(), present);
         ++res.iterations;
 
-        // Rip-up & reroute μόνο των nets με conflict (και όσων δεν βρήκαν διαδρομή).
+        // Rip-up & reroute μόνο των nets με conflict. Όσα δεν βρήκαν διαδρομή
+        // δεν θα βρουν ούτε τώρα (βλ. header).
         for (std::size_t i = 0; i < tasks.size(); ++i) {
             NetRoute& r = res.routes[i];
-            if (r.routed && occ_.conflicts(r) == 0) continue;
-            if (r.routed) occ_.add(r, -1);
+            if (!r.routed || occ_.conflicts(r) == 0) continue;
+            occ_.add(r, -1);
             if (route_net(tasks[i], r)) occ_.add(r, +1);
             ++it.rerouted;
         }

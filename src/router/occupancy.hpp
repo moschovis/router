@@ -1,28 +1,42 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Occupancy: ποια κελιά "πιάνουν" τα routed nets, με clearance.
+// @file occupancy.hpp
+// @brief Occupancy: which cells the routed nets "occupy", including clearance.
 //
-// ─── Γιατί όχι απλώς "ένα net ανά κελί" ──────────────────────────────────────
-// Δύο tracks διαφορετικών nets σε γειτονικά κελιά (0.1 mm) απέχουν πολύ λιγότερο
-// από το  w + clearance = 0.45 mm  που χρειάζεται. Γι' αυτό κάθε κόμβος ενός net
-// "απλώνει" ένα halo: τα κελιά όπου ο άξονας ΑΛΛΟΥ net δεν επιτρέπεται.
+// Problem solved
+//   PathFinder lets nets overlap temporarily and resolves the overlaps by
+//   negotiated congestion. That needs a fast answer to "how many OTHER nets
+//   forbid a track (or via) centred on this node?" — kept here as counters.
 //
-// Απαιτούμενη απόσταση κέντρων ανάμεσα σε κόμβους διαφορετικών nets:
+// ─── Why not simply "one net per cell" ───────────────────────────────────────
+// Two tracks of different nets on adjacent cells (0.1 mm) are far closer than
+// the  w + clearance = 0.45 mm  required. So every node of a net spreads a
+// halo: the cells where ANOTHER net's centreline is not allowed.
+//
+// Required centre distance between nodes of different nets:
 //     track–track   w + c
 //     track–via     w/2 + c + v/2
 //     via–via       v + c
-// Κρατάμε δύο μετρητές ανά κελί:
-//     halo_track[n] = πόσα nets απαγορεύουν εδώ κόμβο track
-//     halo_via[n]   = πόσα nets απαγορεύουν εδώ κόμβο via
-// Κάθε net μετρά μία φορά ανά κελί (dedup με stamp), άρα ένας κόμβος του net X
-// έχει πάντα συνεισφορά 1 από το ίδιο το X, και conflict σημαίνει μετρητής > 1.
+// Two counters per cell:
+//     halo_track[n] = how many nets forbid a track node here
+//     halo_via[n]   = how many nets forbid a via node here
+// Each net counts once per cell (de-duplicated with a stamp), so a node of net
+// X always has a contribution of 1 from X itself, and conflict means count > 1.
 //
-// ─── Τμήματα, όχι μόνο κόμβοι ────────────────────────────────────────────────
-// Ο έλεγχος γίνεται σε κόμβους, αλλά τα tracks είναι ευθύγραμμα τμήματα μήκους
-// ≤ step·√2 ανάμεσα σε κόμβους. Αν ένα σημείο απέχει ≥ R από τα δύο άκρα ενός
-// τέτοιου τμήματος, απέχει ≥ √(R² − step²/2) από όλο το τμήμα. Άρα με ακτίνα
-// halo  R = ⌈√(D² + step²/2)⌉  ισχύει dist ≥ D και για τμήμα–τμήμα (η ελάχιστη
-// απόσταση δύο τμημάτων που δεν τέμνονται πιάνεται σε άκρο του ενός).
+// ─── Segments, not only nodes ────────────────────────────────────────────────
+// Checks are done on nodes, but tracks are straight segments of length
+// ≤ step·√2 between nodes. If a point is ≥ R from both ends of such a
+// segment, it is ≥ √(R² − step²/2) from the whole segment. So with halo
+// radius  R = ⌈√(D² + step²/2)⌉  we get dist ≥ D for segment–segment too
+// (the minimum distance of two non-crossing segments is reached at an
+// endpoint of one of them).
+//
+// Units & conventions
+//   Distances in integer nm; halos are precomputed stencils of grid offsets.
+//
+// Callers / dependencies
+//   router/pathfinder (add/remove routes, conflicts), router/astar (halo
+//   spans feed the present-congestion cost). Depends on grid3d and board.
 #pragma once
 
 #include "grid/grid3d.hpp"
@@ -36,43 +50,52 @@
 
 namespace pcb::router {
 
+/// @brief Per-cell usage and halo counters for negotiated congestion.
+///        Memory: 3 × uint16 + 2 × uint32 per grid cell.
 class Occupancy {
 public:
-    /// `step` = βήμα του grid σε nm (RoutingGrid::xf.step()). Το grid δεν
-    /// τροποποιείται: το A* υπολογίζει το present cost από το track_halo().
+    /// @param board Board (design rules for the radii).
+    /// @param grid  Routing grid; not modified — A* derives the present cost
+    ///              from track_halo().
+    /// @param step  Grid step in nm (RoutingGrid::xf.step()).
     Occupancy(const Board& board, grid::Grid3D& grid, Coord step);
 
-    /// Καθαρίζει όλους τους μετρητές (μία φορά ανά routing run, όχι ανά net).
+    /// @brief Clears all counters (once per routing run, not per net). O(cells).
     void clear() noexcept;
 
-    /// Προσθέτει (delta = +1) ή αφαιρεί (delta = -1) τα halos ενός route.
-    /// Κοστίζει O(κόμβοι · stencil), ανεξάρτητα από το μέγεθος του grid.
+    /// @brief Adds (delta = +1) or removes (delta = -1) a route's halos.
+    /// @note O(route nodes · stencil size), independent of the grid size.
     void add(const NetRoute& r, int delta);
 
-    /// O(1): το present cost δεν αποθηκεύεται ανά κελί.
+    /// @brief Sets the PathFinder present-congestion multiplier p_fac. O(1):
+    ///        the present cost is not stored per cell but computed on the fly
+    ///        as halo × factor.
     void set_present_factor(float f) noexcept { present_ = f; }
     [[nodiscard]] float present_factor() const noexcept { return present_; }
 
-    /// Κόμβοι του route σε halo άλλου net. Προϋπόθεση: το route είναι committed.
+    /// @brief Number of the route's nodes inside another net's halo.
+    /// @pre The route has been add()-ed (committed).
     [[nodiscard]] std::size_t conflicts(const NetRoute& r) const noexcept;
-    /// Γράφει στο `out` τους κόμβους σε conflict (για history cost).
+    /// @brief Appends the conflicting nodes to `out` (they get history cost).
     void conflict_cells(const NetRoute& r, std::vector<CellIndex>& out) const;
 
-    /// Ελεύθερο για κόμβο track / via (κανένα άλλο net). Για route που ΔΕΝ είναι committed.
+    /// @brief Free for a track / via node (no other net)? For a route that is
+    ///        NOT committed. O(1).
     [[nodiscard]] bool track_clear(CellIndex c) const noexcept { return halo_track_[c.index()] == 0; }
     [[nodiscard]] bool via_clear(CellIndex c) const noexcept { return halo_via_[c.index()] == 0; }
 
     [[nodiscard]] std::span<const std::uint16_t> track_halo() const noexcept { return halo_track_; }
     [[nodiscard]] std::span<const std::uint16_t> via_halo() const noexcept { return halo_via_; }
-    /// Πόσα nets έχουν άξονα σε αυτό το κελί.
+    /// @return How many nets have a centreline through this cell.
     [[nodiscard]] std::uint16_t usage(CellIndex c) const noexcept { return usage_[c.index()]; }
 
-    /// Ελάχιστες αποστάσεις κέντρων (nm) ανάμεσα σε κόμβους διαφορετικών nets.
+    /// @brief Minimum centre distances (nm) between nodes of different nets.
     struct Radii { Coord track_track, track_via, via_via; };
     [[nodiscard]] const Radii& radii() const noexcept { return radii_; }
 
 private:
     struct Offset { std::int32_t dx, dy; };
+    /// Grid offsets within a halo radius, precomputed once per radius.
     using Stencil = std::vector<Offset>;
 
     static Stencil make_stencil(Coord min_dist, Coord step);

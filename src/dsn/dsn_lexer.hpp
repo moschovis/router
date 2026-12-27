@@ -1,19 +1,33 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
 //
-// Zero-allocation tokenizer για Specctra DSN/SES (S-expressions).
+// @file dsn_lexer.hpp
+// @brief Zero-allocation tokenizer for Specctra DSN/SES (S-expressions).
 //
-// Τα tokens είναι std::string_view μέσα στο αρχικό κείμενο: το κείμενο πρέπει να
-// ζει όσο χρησιμοποιούνται τα tokens. Ο lexer δεν κάνει καμία δέσμευση μνήμης.
+// Problem solved
+//   KiCad hands the board to an external autorouter as a Specctra DSN file:
+//   a large S-expression whose quoting rules can change mid-file through
+//   `(string_quote X)`. This lexer turns it into tokens without copying.
 //
-// Κανόνες:
-//  * '(' και ')' είναι tokens από μόνα τους.
-//  * Quoted string: ξεκινά και τελειώνει με τον τρέχοντα quote char (αρχικά '"').
-//    Δεν υπάρχουν escapes στο Specctra. Το token δεν περιέχει τα εισαγωγικά.
-//  * `(string_quote X)`: ο χαρακτήρας X διαβάζεται αυτούσιος και γίνεται ο νέος
-//    quote char. Αυτό γίνεται μέσα στον lexer, άρα δουλεύει και στο skip.
-//  * Atom: οτιδήποτε άλλο μέχρι whitespace, '(' , ')' ή quote char.
-//  * Σχόλιο: '#' όταν είναι ο πρώτος μη-κενός χαρακτήρας της γραμμής, μέχρι το
-//    τέλος της γραμμής. Ένα '#' μέσα σε atom (π.χ. net "RST#") δεν είναι σχόλιο.
+// Conventions
+//   Pure text processing: no units here (dsn_parser.hpp converts lengths to
+//   integer nm). Positions are byte offsets, reported 1-based (line/column).
+//
+// Callers / dependencies
+//   Used by dsn/dsn_parser.cpp (and the SES checks in tests). Standard library only.
+//
+// Notes:
+//   Tokens are std::string_view into the source text: the text must outlive
+//   the tokens. The lexer performs no allocation.
+//
+// Rules:
+//  * '(' and ')' are tokens by themselves.
+//  * Quoted string: starts and ends with the current quote char (initially '"').
+//    Specctra has no escapes. The token text excludes the quotes.
+//  * `(string_quote X)`: X is read verbatim and becomes the new quote char.
+//    This happens inside the lexer, so it also works while skipping lists.
+//  * Atom: anything else up to whitespace, '(', ')' or the quote char.
+//  * Comment: '#' when it is the first non-blank character of a line, up to
+//    the end of the line. A '#' inside an atom (e.g. net "RST#") is not one.
 #pragma once
 
 #include <cstddef>
@@ -24,14 +38,16 @@
 
 namespace pcb::dsn {
 
+/// @brief Kind of a DSN token.
 enum class TokenKind : std::uint8_t { LParen, RParen, Atom, String, End };
 
+/// @brief One token: a view into the source text plus its byte offset.
 struct Token {
     TokenKind        kind = TokenKind::End;
-    std::string_view text;        ///< περιεχόμενο (χωρίς εισαγωγικά για String)
-    std::size_t      offset = 0;  ///< θέση στο αρχικό κείμενο, για μηνύματα λάθους
+    std::string_view text;        ///< token text (without the quotes for String)
+    std::size_t      offset = 0;  ///< byte offset in the source text, for error messages
 
-    /// Atom ή String: και τα δύο είναι "λέξεις" για τον parser.
+    /// @return true for Atom or String: both are "words" to the parser.
     [[nodiscard]] bool is_word() const noexcept {
         return kind == TokenKind::Atom || kind == TokenKind::String;
     }
@@ -40,16 +56,20 @@ struct Token {
     }
 };
 
+/// @brief Human-readable token kind for error messages.
 [[nodiscard]] std::string_view to_string(TokenKind k) noexcept;
 
-/// Θέση για μηνύματα λάθους (1-based).
+/// @brief Position for error messages (1-based).
 struct SourcePos {
     std::size_t line   = 1;
     std::size_t column = 1;
 };
+/// @brief Converts a byte offset to a 1-based line/column.
+/// @param text Source text. @param offset Byte offset (clamped to size).
+/// @return Position. O(offset): only called when reporting an error.
 [[nodiscard]] SourcePos position_of(std::string_view text, std::size_t offset) noexcept;
 
-/// Λάθος σύνταξης/δομής με θέση στο αρχείο.
+/// @brief Syntax/structure error carrying its position in the file.
 class DsnError : public std::runtime_error {
 public:
     DsnError(const std::string& what, SourcePos pos)
@@ -62,26 +82,32 @@ private:
     SourcePos pos_;
 };
 
+/// @brief Pull-based tokenizer with one token of look-ahead.
+///        Each token is produced in O(length); the whole file in O(N).
 class Lexer {
 public:
+    /// @param text DSN/SES source; must outlive the Lexer and its tokens.
     explicit Lexer(std::string_view text) noexcept : text_{text} {}
 
-    /// Επόμενο token (καταναλώνεται).
+    /// @brief Returns and consumes the next token (End at end of input).
+    /// @throws DsnError on an unterminated quoted string.
     [[nodiscard]] Token next();
-    /// Επόμενο token χωρίς κατανάλωση.
+    /// @brief Returns the next token without consuming it.
     [[nodiscard]] Token peek();
 
-    /// Καταναλώνει όλα τα tokens μέχρι και το ')' που κλείνει την τρέχουσα λίστα,
-    /// δηλαδή υποθέτει ότι το '(' της έχει ήδη διαβαστεί. Μετρά βάθος, άρα
-    /// προσπερνά σωστά φωλιασμένες λίστες. Χωρίς αναδρομή (δεν υπάρχει κίνδυνος
-    /// stack overflow σε βαθιά αρχεία).
+    /// @brief Consumes every token up to and including the ')' that closes the
+    ///        current list (its '(' must already have been read). Counts depth,
+    ///        so nested lists are skipped correctly. Iterative, not recursive:
+    ///        no stack overflow on deeply nested files. O(tokens skipped).
+    /// @throws DsnError if the input ends before the list closes.
     void skip_rest_of_list();
 
     [[nodiscard]] std::string_view text() const noexcept { return text_; }
     [[nodiscard]] char quote_char() const noexcept { return quote_; }
     [[nodiscard]] SourcePos pos(std::size_t offset) const noexcept { return position_of(text_, offset); }
 
-    /// Ρίχνει DsnError στη θέση του token.
+    /// @brief Throws a DsnError located at the given token.
+    /// @param at Offending token. @param msg Message.
     [[noreturn]] void fail(const Token& at, const std::string& msg) const;
 
 private:

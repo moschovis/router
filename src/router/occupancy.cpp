@@ -1,4 +1,8 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file occupancy.cpp
+// @brief Halo stencils and usage counters for negotiated congestion (see
+//        occupancy.hpp for the clearance geometry).
 #include "router/occupancy.hpp"
 
 #include "grid/grid_builder.hpp"
@@ -11,9 +15,13 @@ namespace pcb::router {
 using grid::GridPos;
 
 namespace {
+/// @brief ⌈v/2⌉ for v ≥ 0.
 Coord half_up(Coord v) noexcept { return (v + 1) / 2; }
 }  // namespace
 
+/// @brief All grid offsets strictly closer than R = ⌈√(D² + step²/2)⌉.
+/// @param min_dist Required centre distance D (nm). @param step Grid step (nm).
+/// @return The stencil; size O((R/step)²).
 Occupancy::Stencil Occupancy::make_stencil(Coord min_dist, Coord step) {
     // R = ⌈√(D² + step²/2)⌉ (βλ. header). Τα κελιά με απόσταση < R από τον κόμβο
     // απαγορεύονται· σε απόσταση ακριβώς R επιτρέπονται.
@@ -54,6 +62,8 @@ void Occupancy::clear() noexcept {
     std::fill(halo_via_.begin(), halo_via_.end(), std::uint16_t{0});
 }
 
+// Same epoch trick as SearchState: the stamp arrays de-duplicate one net's
+// overlapping halos without ever being cleared (except on wrap-around).
 void Occupancy::next_token() noexcept {
     if (++token_ == 0) {
         std::fill(stamp_track_.begin(), stamp_track_.end(), 0u);
@@ -62,6 +72,8 @@ void Occupancy::next_token() noexcept {
     }
 }
 
+/// @brief Adds `delta` to every in-bounds cell of the stencil around c on c's
+///        layer, counting each cell at most once per add() call (stamp).
 void Occupancy::stamp(CellIndex c, const Stencil& st, std::vector<std::uint16_t>& halo,
                       std::vector<std::uint32_t>& stamps, int delta) {
     const GridPos p = grid_.pos(c);
@@ -80,7 +92,9 @@ void Occupancy::stamp(CellIndex c, const Stencil& st, std::vector<std::uint16_t>
 }
 
 void Occupancy::add(const NetRoute& r, int delta) {
-    next_token();
+    next_token();  // one epoch per route: the net is counted once per cell
+    // A via forbids other nets' tracks within w/2+c+v/2 and their vias within
+    // v+c; a track node forbids tracks within w+c and vias within w/2+c+v/2.
     for (const CellIndex c : r.cells) {
         usage_[c.index()] = static_cast<std::uint16_t>(static_cast<int>(usage_[c.index()]) + delta);
         const bool via = std::binary_search(r.via_cells.begin(), r.via_cells.end(), c);

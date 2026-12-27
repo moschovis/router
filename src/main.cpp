@@ -1,12 +1,19 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file main.cpp
+// @brief `autorouter` command-line tool: routes a KiCad Specctra DSN export
+//        and writes a Specctra Session (.ses) for KiCad to import.
 //
 // autorouter <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N] [--edge-clearance MM]
 //            [--wrong-way-penalty X] [--via-cost C] [--no-optimize]
 //
+// Lengths on the command line are in mm and converted to integer nm.
+// All routing work is delegated to app::run_pipeline().
+//
 // Exit codes:
-//   0  όλα τα nets δρομολογήθηκαν χωρίς conflicts
-//   1  λάθος (ορίσματα, I/O, μη έγκυρο DSN)
-//   2  το SES γράφτηκε, αλλά η δρομολόγηση είναι ελλιπής (unroutable nets ή conflicts)
+//   0  all nets routed without conflicts
+//   1  error (arguments, I/O, invalid DSN)
+//   2  the SES was written but routing is incomplete (unroutable nets or conflicts)
 #include "app/pipeline.hpp"
 #include "dsn/dsn_lexer.hpp"
 
@@ -23,6 +30,7 @@
 
 namespace {
 
+/// @brief Prints the command-line help to stderr.
 void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s <input.dsn> -o <output.ses> [--grid-res MM] [--max-iters N]\n"
@@ -38,6 +46,8 @@ void usage(const char* argv0) {
                  argv0);
 }
 
+/// @brief Parses a whole string as a number (no trailing characters).
+/// @return The value, or nullopt if s is not exactly one number.
 template <typename T>
 std::optional<T> parse_number(std::string_view s) {
     T v{};
@@ -48,6 +58,7 @@ std::optional<T> parse_number(std::string_view s) {
 
 }  // namespace
 
+/// @brief CLI entry point. @return 0 complete, 1 error, 2 incomplete routing.
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     std::string input, output;

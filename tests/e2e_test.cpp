@@ -2,8 +2,11 @@
 #include "app/pipeline.hpp"
 #include "dsn/dsn_lexer.hpp"
 #include "export/ses_exporter.hpp"
+#include "grid/grid_builder.hpp"
+#include "router/pathfinder.hpp"
 #include "sexpr.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <set>
@@ -89,6 +92,112 @@ static void test_simplify() {
     CHECK(ses::quote("GND") == "GND");
     CHECK(ses::quote("Net-(R1-Pad2)") == "\"Net-(R1-Pad2)\"");
     CHECK(ses::quote("") == "\"\"");
+}
+
+/// Replaces the first `from` in the text; the test fails if there is none.
+static std::string replaced(std::string text, std::string_view from, std::string_view to) {
+    const std::size_t at = text.find(from);
+    CHECK(at != std::string::npos);
+    return at == std::string::npos ? text : text.replace(at, from.size(), to);
+}
+
+// Net classes: each net is drawn in its own width; a class that does not fit
+// on the board falls back to the default rules and says so.
+static void test_net_classes() {
+    const auto with_class = [](std::string_view rule) {
+        return replaced(std::string{kDsn}, "(pins R1-2 R2-2 J1-1))",
+                        "(pins R1-2 R2-2 J1-1)) (class kicad_default N1 (rule (width 250) (clearance 200)))"
+                        " (class Power \"Net-(R1-Pad2)\" (rule " + std::string{rule} + "))");
+    };
+    const auto widths = [](const std::string& ses, std::string_view net) {
+        std::set<std::string> w;
+        const Node root = test_sexpr::parse(ses);
+        const Node* routes = root.child("routes");
+        const Node* out = routes ? routes->child("network_out") : nullptr;
+        if (out == nullptr) return w;
+        for (const Node* n : out->children("net"))
+            if (n->kids.at(1).atom == net)
+                for (const Node* wire : n->children("wire")) w.insert(wire->child("path")->kids.at(2).atom);
+        return w;
+    };
+    const auto warned = [](const app::PipelineResult& r, std::string_view text) {
+        return std::ranges::any_of(r.warnings, [&](const std::string& w) { return w.find(text) != std::string::npos; });
+    };
+
+    std::ostringstream fits;
+    const app::PipelineResult a = app::run_pipeline(with_class("(width 800) (clearance 300)"), fits);
+    CHECK(a.complete() && !warned(a, "net class"));
+    CHECK(widths(fits.str(), "N1") == std::set<std::string>{"2500"});  // 0.1 um units
+    CHECK(widths(fits.str(), "Net-(R1-Pad2)") == std::set<std::string>{"8000"});
+
+    // 9 mm wide tracks cannot leave pads that are 3 mm apart.
+    std::ostringstream tight;
+    const app::PipelineResult b = app::run_pipeline(with_class("(width 9000) (clearance 200)"), tight);
+    CHECK(b.complete() && warned(b, "drawn 250 um wide instead: Net-(R1-Pad2)"));
+    CHECK(widths(tight.str(), "Net-(R1-Pad2)") == std::set<std::string>{"2500"});
+}
+
+// A mounting hole on the straight line between two pads: the track goes round.
+static void test_mounting_hole() {
+    const std::string dsn = replaced(
+        replaced(std::string{kDsn}, "(component Conn", "(component M3 (place H1 15000 -6000 front 0))\n (component Conn"),
+        "(image Conn", "(image M3 (keepout \"\" (circle F.Cu 3200)) (keepout \"\" (circle B.Cu 3200)))\n (image Conn");
+    std::ostringstream out;
+    CHECK(app::run_pipeline(dsn, out).complete());
+    const Node root = test_sexpr::parse(out.str());
+    const Node* nets = root.child("routes") ? root.child("routes")->child("network_out") : nullptr;
+    CHECK(nets != nullptr);
+    if (nets == nullptr) return;
+    std::size_t segments = 0;
+    for (const Node* net : nets->children("net"))
+        for (const Node* wire : net->children("wire")) {
+            const std::vector<Node>& k = wire->child("path")->kids;  // path LAYER WIDTH x y x y ...
+            for (std::size_t i = 3; i + 3 < k.size(); i += 2, ++segments) {
+                const double x = std::stod(k[i].atom) - 150000, y = std::stod(k[i + 1].atom) + 60000;
+                const double dx = std::stod(k[i + 2].atom) - 150000 - x, dy = std::stod(k[i + 3].atom) + 60000 - y;
+                const double t = std::clamp(-(x * dx + y * dy) / (dx * dx + dy * dy), 0.0, 1.0);
+                CHECK(std::hypot(x + t * dx, y + t * dy) >= 16000 + 2000 + 1250);  // hole + clearance + half track
+            }
+        }
+    CHECK(segments > 2);
+}
+
+// Ten nets between pads on a 1.27 mm lattice. The default negotiation ends with
+// conflicts after all its iterations although a solution exists; the
+// slow one, which the pipeline then tries, finds the solution.
+static void test_negotiation_deadlock() {
+    constexpr int kPads[][2] = {  // lattice x, y; two pads per net
+        {3, 1}, {4, 4}, {5, 5}, {1, 6}, {5, 1}, {6, 6}, {1, 2}, {5, 3}, {6, 5}, {1, 1},
+        {3, 3}, {4, 6}, {3, 4}, {4, 2}, {6, 2}, {1, 3}, {4, 1}, {2, 1}, {5, 4}, {2, 3}};
+    std::string places, nets;
+    Board b{Box::from_corners({0, 0}, {mm(8.89), mm(8.89)})};
+    b.add_layer("F.Cu", Direction::Horizontal);
+    b.add_layer("B.Cu", Direction::Vertical);
+    for (std::size_t i = 0; i < std::size(kPads); ++i) {
+        const std::string n = std::to_string(i / 2), ref = "P" + std::to_string(i);
+        const int x = 1270 * kPads[i][0], y = 1270 * kPads[i][1];
+        places += "(place " + ref + " " + std::to_string(x) + " " + std::to_string(y) + " front 0)";
+        nets += i % 2 == 0 ? "(net N" + n + " (pins " + ref + "-1" : " " + ref + "-1))";
+        Pad p;
+        p.pin = {ref, "1"};
+        p.position = {x * 1000, y * 1000};
+        p.shape = Box{p.position, p.position}.inflated(mm(0.3));
+        p.layers = LayerMask::single(LayerId{0});
+        p.net = i % 2 == 0 ? b.add_net("N" + n) : *b.find_net("N" + n);
+        b.add_pad(std::move(p));
+    }
+    grid::RoutingGrid rg = grid::GridBuilder{b}.build();
+    const router::RouteResult plain = router::PathFinder{b, rg}.run();
+    CHECK(plain.unroutable.empty() && plain.conflicts > 0);  // else this board tests nothing
+
+    std::ostringstream out;
+    const app::PipelineResult r = app::run_pipeline(
+        "(pcb x (unit um) (structure (layer F.Cu) (layer B.Cu) (boundary (rect pcb 0 0 8890 8890))"
+        " (rule (width 250) (clearance 200)))"
+        " (placement (component One " + places + "))"
+        " (library (image One (pin S 1 0 0)) (padstack S (shape (rect F.Cu -300 -300 300 300))))"
+        " (network " + nets + "))", out);
+    CHECK(r.nets_total == 10 && r.complete());
 }
 
 static void test_end_to_end() {
@@ -186,6 +295,9 @@ static void test_invalid_dsn() {
 int main() {
     test_simplify();
     test_end_to_end();
+    test_net_classes();
+    test_mounting_hole();
+    test_negotiation_deadlock();
     test_invalid_dsn();
     if (failures == 0) std::printf("e2e_test: all tests passed\n");
     return failures == 0 ? 0 : 1;

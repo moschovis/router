@@ -2,6 +2,7 @@
 #include "dsn/dsn_lexer.hpp"
 #include "dsn/dsn_parser.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string_view>
 
@@ -176,6 +177,68 @@ static void test_board() {
     CHECK(unknown_pin_warned);
 }
 
+// Net classes, rotated pads and keepouts, as KiCad writes them.
+constexpr std::string_view kClasses = R"DSN(
+(pcb x (parser (string_quote ")) (unit um)
+  (structure (layer F.Cu) (layer B.Cu)
+    (boundary (path pcb 0  0 0  40000 0  40000 -30000  0 -30000  0 0))
+    (keepout "" (polygon F.Cu 0  1000 -20000  5000 -20000  5000 -25000  1000 -25000))
+    (wire_keepout "" (rect B.Cu 1000 -5000 2000 -4000))
+    (keepout "" (polygon F.Cu 0  5000 -5000  35000 -5000  35000 -15000  5000 -15000))
+    (via "Via_600:300_um" "Via_900:400_um")
+    (rule (width 200) (clearance 150)))
+  (placement
+    (component Two (place R1 10000 -10000 front 45) (place R2 20000 -10000 front 0) (place R3 30000 -10000 front 0))
+    (component Hole (place H1 35000 -25000 back 90)))
+  (library
+    (image Two (pin P 1 -1000 0) (pin P 2 1000 0))
+    (image Hole (keepout "" (circle F.Cu 3200 1000 0)))
+    (padstack P (shape (rect F.Cu -600 -200 600 200)))
+    (padstack "Via_600:300_um" (shape (circle F.Cu 600)) (shape (circle B.Cu 600)))
+    (padstack "Via_900:400_um" (shape (circle F.Cu 900)) (shape (circle B.Cu 900))))
+  (network
+    (net SIG (pins R1-1 R2-1)) (net VCC (pins R1-2 R3-2)) (net LONE (pins R3-1))
+    (class kicad_default SIG (circuit (use_via "Via_600:300_um")) (rule (width 200) (clearance 150)))
+    (class Power VCC (circuit (use_via "Via_900:400_um")) (rule (width 800) (clearance 280)))
+    (class HV LONE (circuit (use_via "Via_600:300_um")) (rule (width 3000) (clearance 5000)))))
+)DSN";
+
+static void test_classes_and_keepouts() {
+    const ParseResult r = parse_dsn(kClasses);
+    const Board& b = r.board;
+    // Widths per net; the rules hold the strictest class that has a net to route.
+    CHECK(b.track_width_of(*b.find_net("SIG")) == 200'000 && b.track_width_of(*b.find_net("VCC")) == 800'000);
+    CHECK(b.rules().track_width == 800'000 && b.rules().clearance == 280'000);
+    CHECK(b.rules().via_diameter == 900'000 && b.rules().via_drill == 400'000 && r.via_padstack == "Via_900:400_um");
+    CHECK(r.default_rules.track_width == 200'000 && r.default_rules.clearance == 150'000);
+
+    // A pad at 45 degrees keeps its own outline: 1.2 x 0.4 mm, not the 1.13 mm
+    // square around it. Upright pads stay plain boxes.
+    const Pad& turned = b.pad(*b.find_pad("R1", "1"));
+    CHECK(turned.outline.hull.size() == 4 && turned.outline.radius == 0);
+    CHECK(turned.bbox().width() > 1'130'000 && turned.bbox().width() < 1'133'000);
+    CHECK(b.pad(*b.find_pad("R2", "1")).outline.empty());
+
+    // The area around the resistors is a placement area, the others are bans.
+    CHECK(b.keepouts().size() == 3);
+    bool noted = false;
+    for (const auto& w : r.warnings) noted |= w.find("1 keepout area(s) contain pads") != std::string::npos;
+    CHECK(noted);
+    std::size_t holes = 0;
+    for (const Keepout& k : b.keepouts()) {
+        if (!k.hole) continue;
+        ++holes;  // mirrored and turned by 90 degrees, like a pin of the same image
+        CHECK(k.polygon.size() == 1 && k.polygon[0] == (Point{mm(35), mm(-26)}) && k.radius == 1'600'000);
+        CHECK(k.layers.test(LayerId{1}) && !k.layers.test(LayerId{0}));
+    }
+    CHECK(holes == 1);
+    CHECK(std::ranges::count_if(b.keepouts(), [](const Keepout& k) { return k.tracks && !k.vias; }) == 1);
+
+    // convex_hull: order, inner and collinear points.
+    CHECK(convex_hull({{0, 0}, {4, 4}, {4, 0}, {2, 0}, {1, 1}, {0, 4}}) ==
+          (std::vector<Point>{{0, 0}, {4, 0}, {4, 4}, {0, 4}}));
+}
+
 static void test_errors() {
     bool threw = false;
     try { (void)parse_dsn("(pcb x (resolution um 10) (structure (layer F.Cu)"); }
@@ -193,6 +256,7 @@ int main() {
     test_lexer();
     test_numbers();
     test_board();
+    test_classes_and_keepouts();
     test_errors();
     std::puts(failures ? "FAILED" : "OK");
     return failures ? 1 : 0;

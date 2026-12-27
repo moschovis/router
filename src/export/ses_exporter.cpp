@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file ses_exporter.cpp
+// @brief Route simplification and Specctra Session writer (see ses_exporter.hpp).
 #include "export/ses_exporter.hpp"
 
 #include <algorithm>
@@ -7,33 +10,25 @@
 
 namespace pcb::ses {
 
-using grid::CellFlag;
-using grid::CellIndex;
 using grid::GridPos;
 
 namespace {
 
-/// (resolution um 10): μία μονάδα SES = 0.1 µm = 100 nm.
+/// (resolution um 10): one SES unit = 0.1 µm = 100 nm.
 constexpr Coord kNmPerUnit = 100;
 
-/// nm → μονάδες SES, στρογγύλευση στο πλησιέστερο (μισό → πάνω), σωστά και για αρνητικά.
+/// @brief nm -> SES units, rounded to nearest (half -> up), correct for negatives.
 Wide to_units(Coord v) noexcept { return floor_div(2 * v + kNmPerUnit, 2 * kNmPerUnit); }
 
+/// @return Euclidean length of a segment in nm.
 double seg_len(Point a, Point b) noexcept {
     return std::hypot(static_cast<double>(a.x - b.x), static_cast<double>(a.y - b.y));
-}
-
-/// Αλλαγή layer μέσα σε through-hole pin του ίδιου net: η οπή κάνει τη σύνδεση.
-bool through_pin(const grid::Grid3D& g, CellIndex a, CellIndex b, NetId net) noexcept {
-    const auto& ca = g.at(a);
-    const auto& cb = g.at(b);
-    return ca.has(CellFlag::Pin) && cb.has(CellFlag::Pin) && ca.owner == net && cb.owner == net;
 }
 
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Απλοποίηση
+// Simplification
 // ---------------------------------------------------------------------------
 
 NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& route) {
@@ -56,7 +51,7 @@ NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& 
             const GridPos p = g.pos(seg[k - 1]), q = g.pos(seg[k]);
             const Point   qn = rg.xf.to_nm(q);
             if (p.layer != q.layer) {
-                if (!through_pin(g, seg[k - 1], seg[k], route.net)) out.vias.push_back(qn);
+                if (!router::through_pin_hop(g, seg[k - 1], seg[k], route.net)) out.vias.push_back(qn);
                 flush();
                 cur = WirePath{q.layer, {qn}};
                 dir_x = dir_y = 0;
@@ -81,7 +76,7 @@ NetGeometry simplify_route(const grid::RoutingGrid& rg, const router::NetRoute& 
 }
 
 // ---------------------------------------------------------------------------
-// Ονόματα
+// Names
 // ---------------------------------------------------------------------------
 
 std::string default_via_padstack(const Board& board) {
@@ -105,7 +100,7 @@ std::string quote(std::string_view name) {
 }
 
 // ---------------------------------------------------------------------------
-// Εγγραφή
+// Writing
 // ---------------------------------------------------------------------------
 
 SesStats write_ses(std::ostream& out, const Board& board, const grid::RoutingGrid& rg,
@@ -134,13 +129,13 @@ SesStats write_ses(std::ostream& out, const Board& board, const grid::RoutingGri
             << to_units(board.rules().via_diameter) << " 0 0)\n        )\n";
     out << "        (attach off)\n      )\n    )\n";
 
-    const Wide width = to_units(board.rules().track_width);
     out << "    (network_out\n";
     for (const router::NetRoute& r : result.routes) {
         if (!r.routed) continue;
         const NetGeometry geo = simplify_route(rg, r);
         if (geo.wires.empty() && geo.vias.empty()) continue;
         ++st.nets;
+        const Wide width = to_units(board.track_width_of(r.net));
         out << "      (net " << quote(board.net(r.net).name()) << "\n";
         for (const WirePath& w : geo.wires) {
             out << "        (wire\n          (path " << layer_name(w.layer) << " " << width;

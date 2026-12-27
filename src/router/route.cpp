@@ -1,4 +1,7 @@
-// SPDX-License-Identifier: TBD (MIT ή Apache-2.0, βλ. spec §3.1)
+// SPDX-License-Identifier: TBD (MIT or Apache-2.0, see spec §3.1)
+//
+// @file route.cpp
+// @brief Route bookkeeping: via detection and cell de-duplication.
 #include "router/route.hpp"
 
 #include <algorithm>
@@ -10,7 +13,7 @@ using grid::CellFlag;
 bool through_pin_hop(const Grid3D& g, CellIndex a, CellIndex b, NetId net) noexcept {
     const auto& ca = g.at(a);
     const auto& cb = g.at(b);
-    return ca.has(CellFlag::Pin) && cb.has(CellFlag::Pin) && ca.owner == net && cb.owner == net;
+    return ca.has(CellFlag::ThroughHole) && cb.has(CellFlag::ThroughHole) && ca.owner == net && cb.owner == net;
 }
 
 void finalize_route(const Grid3D& g, NetRoute& r) {
